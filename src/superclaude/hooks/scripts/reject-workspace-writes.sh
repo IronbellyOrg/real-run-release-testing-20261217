@@ -25,7 +25,7 @@ TARGET="$(printf '%s' "$INPUT" | jq -r '.tool_input.file_path // empty' 2>/dev/n
 # Match `.claude/skills/<X>-workspace/<remainder>` anywhere in the path.
 # The trailing `/` after `-workspace` is what distinguishes a directory segment
 # from a file named `workspace.md` or `something-workspace.md`.
-if [[ "$TARGET" =~ \.claude/skills/([^/]+)-workspace/(.*)$ ]]; then
+if [[ "$TARGET" =~ \.claude/skills/([^/]+)-workspaces/(.*)$ ]]; then
     SKILL_X="${BASH_REMATCH[1]}"
     REMAINDER="${BASH_REMATCH[2]}"
     cat >&2 <<EOF
