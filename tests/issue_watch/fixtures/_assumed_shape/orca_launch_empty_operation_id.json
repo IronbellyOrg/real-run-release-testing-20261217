@@ -1,0 +1,14 @@
+{
+  "_assumed_shape": true,
+  "source": "built from the captured orca_launch_success.json (live test U2, 2026-12-02): the same reply with an empty operation id",
+  "note": "Constructed, not captured: an exit-0 reply whose operation id, at the first OPERATION_ID_PATHS path (result.operationId), is the empty string: it counts as no id, so the outcome is unknown. test_launch.py pins that the empty string sits at OPERATION_ID_PATHS[0], so a changed path fails there.",
+  "payload": {
+    "ok": true,
+    "result": {
+      "outcome": {
+        "kind": "terminal"
+      },
+      "operationId": ""
+    }
+  }
+}

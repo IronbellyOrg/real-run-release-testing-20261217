@@ -1,0 +1,94 @@
+# SuperClaude dependency allow-list (AC3 / R-015 / T01.17)
+#
+# This file enumerates every top-level Python package that may appear in
+# `uv pip list` after installing `superclaude[dev]`. The list is the union of:
+#
+#   1. The baseline snapshot taken before the eval CLI lands its runtime deps
+#      (pre-eval-CLI tree, captured 2026-05-20).
+#   2. The AC3 allow-list of additions permitted while the eval CLI lands:
+#        - pexpect    (transitive via vendored ptytest)
+#        - jsonschema (already a transitive dep; promoted to direct in pyproject)
+#
+# Comparison is name-only — versions are not pinned here. Lines starting with
+# `#` and blank lines are ignored. Package names are case-insensitive and
+# normalised via PEP 503 (underscores → hyphens, lower-cased).
+#
+# To regenerate after a deliberate dep addition that has been approved:
+#   uv pip install -e ".[dev]"
+#   uv pip list --format=json \
+#     | python -c "import json,sys; \
+#         names=sorted({p['name'].lower().replace('_','-') for p in json.load(sys.stdin)}); \
+#         print('\n'.join(names))" \
+#     | tee /tmp/new_baseline.txt
+# Then merge changes into this file and update the spec at
+# .dev/releases/current/cliEval/artifacts/D-0015/spec.md.
+#
+# Removals do not fail the check (a dev tool can be dropped without ceremony).
+# Additions outside this list MUST fail CI.
+
+# --- Pre-eval-CLI baseline (current install snapshot) ---
+ast-serialize
+attrs
+black
+build
+click
+coverage
+iniconfig
+jsonschema
+jsonschema-specifications
+librt
+markdown-it-py
+mdurl
+mypy
+mypy-extensions
+numpy
+packaging
+pathspec
+platformdirs
+pluggy
+py-cpuinfo
+pygments
+pyproject-hooks
+pytest
+pytest-benchmark
+pytest-cov
+pytokens
+pyyaml
+referencing
+rich
+rpds-py
+ruff
+scipy
+superclaude
+typing-extensions
+
+# --- AC3 allow-list additions (permitted while eval CLI lands) ---
+pexpect
+ptyprocess
+
+# --- Templating dependency (declared in pyproject.toml) ---
+# jinja2 is a declared runtime dependency. markupsafe is its hard runtime
+# dependency (auto-installed with it).
+jinja2
+markupsafe
+
+# --- Python <3.11 backports auto-installed via pytest ---
+# pytest-9 pulls these transitively on Python 3.10/3.11 (exceptiongroup also on
+# 3.11 for the ExceptionGroup type backport). Both are stdlib in 3.11+/3.12+.
+exceptiongroup
+tomli
+
+# --- httpx runtime dep (approved; declared in pyproject [project.dependencies]) ---
+# httpx is a direct runtime dependency (T2 proxy HTTP transport). The remaining
+# names are httpx's hard transitive closure, auto-installed with it:
+#   httpx -> anyio, certifi, httpcore, idna ; httpcore -> h11, certifi ;
+#   anyio -> sniffio (listed defensively -- not top-level in the current
+#   resolved [dev] set, so AC3 passes without it, but pinned so a future
+#   resolver that surfaces it top-level does not re-break the gate)
+httpx
+anyio
+sniffio
+certifi
+h11
+httpcore
+idna

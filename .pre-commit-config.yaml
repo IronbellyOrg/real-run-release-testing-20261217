@@ -1,0 +1,166 @@
+# SuperClaude Framework - Pre-commit Hooks
+# See https://pre-commit.com for more information
+
+repos:
+  # Basic file checks
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v4.5.0
+    hooks:
+      - id: trailing-whitespace
+        # Issue 501: preserve raw patch prefixes and captured pytest padding.
+        exclude: |
+          (?x)(
+            \.md$|
+            ^tests/troubleshoot/fixtures/|
+            ^\.dev/tasks/done/TASK-WF-planTheFixForIss-20261123-185337/artifacts/(plan\.diff|task-[1-4]\.diff|lens-template\.txt|regression-before\.txt)$
+          )
+      - id: end-of-file-fixer
+        # Issue 501: hashed source-input snapshot and verbatim CLI manifests.
+        exclude: |
+          (?x)(
+            ^tests/troubleshoot/fixtures/|
+            ^\.dev/tasks/archive/TASK-WF-planTheFixForIss-20261123-180531/source\.md$|
+            ^\.dev/tasks/done/TASK-WF-planTheFixForIss-20261123-185337/artifacts/repaired-cli/manifest\.json$|
+            ^\.dev/troubleshoot/bug-swarm-refactor-find-recommends-unavailable-20261123170314/stub-run/manifest\.json$
+          )
+      - id: check-yaml
+        args: ['--unsafe']  # Allow custom YAML tags
+      - id: check-json
+      - id: check-toml
+      - id: check-added-large-files
+        args: ['--maxkb=1000']
+      - id: check-merge-conflict
+      - id: check-case-conflict
+      - id: mixed-line-ending
+        args: ['--fix=lf']
+        exclude: '^tests/troubleshoot/fixtures/'
+
+  # Secret detection (critical for security)
+  - repo: https://github.com/Yelp/detect-secrets
+    rev: v1.4.0
+    hooks:
+      - id: detect-secrets
+        args:
+          - '--baseline'
+          - '.secrets.baseline'
+        exclude: |
+          (?x)^(
+            .*\.lock$|
+            .*package-lock\.json$|
+            .*pnpm-lock\.yaml$|
+            .*\.min\.js$|
+            .*\.min\.css$|
+            tests/swarm/fixtures/bare_review_v1/golden/.*
+          )$
+
+  # Additional secret patterns (from CLAUDE.md)
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v4.5.0
+    hooks:
+      - id: detect-private-key
+        exclude: |
+          (?x)^(
+            \.dev/releases/archive/.*|
+            \.dev/releases/backlog/.*|
+            \.dev/releases/complete/.*
+          )$
+      - id: check-yaml
+        name: Check for hardcoded secrets
+        entry: |
+          bash -c '
+          if grep -rE "(sk_live_[a-zA-Z0-9]{24,}|pk_live_[a-zA-Z0-9]{24,}|sk_test_[a-zA-Z0-9]{24,}|pk_test_[a-zA-Z0-9]{24,}|SUPABASE_SERVICE_ROLE_KEY\s*=\s*[^[:space:]]*eyJ|SUPABASE_ANON_KEY\s*=\s*[^[:space:]]*eyJ|NEXT_PUBLIC_SUPABASE_ANON_KEY\s*=\s*[^[:space:]]*eyJ|OPENAI_API_KEY\s*=\s*[^[:space:]]*sk-|TWILIO_AUTH_TOKEN\s*=\s*[^[:space:]]*[a-f0-9]{32}|INFISICAL_TOKEN\s*=\s*[^[:space:]]*st\.|DATABASE_URL\s*=\s*[^[:space:]]*postgres.*@.*:.*/.*(password|passwd))" "$@" 2>/dev/null; then
+            echo "🚨 BLOCKED: Hardcoded secrets detected!"
+            echo "Replace with placeholders: your_token_here, \${VAR_NAME}, etc."
+            exit 1
+          fi
+          '
+
+  # Conventional Commits validation
+  - repo: https://github.com/compilerla/conventional-pre-commit
+    rev: v3.0.0
+    hooks:
+      - id: conventional-pre-commit
+        stages: [commit-msg]
+        args: []
+
+  # Markdown linting
+  - repo: https://github.com/igorshubovych/markdownlint-cli
+    rev: v0.38.0
+    hooks:
+      - id: markdownlint
+        args: ['--fix']
+        exclude: |
+          (?x)^(
+            CHANGELOG\.md|
+            .*node_modules.*|
+            .*\.min\.md$|
+            \.dev/.*|
+            src/superclaude/core/ISSUE-.*\.md|
+            tests/swarm/fixtures/bare_review_v1/golden/.*|
+            tests/troubleshoot/fixtures/.*
+          )$
+
+  # YAML linting
+  - repo: https://github.com/adrienverge/yamllint
+    rev: v1.33.0
+    hooks:
+      - id: yamllint
+        args: ['-d', '{extends: default, rules: {line-length: disable, document-start: disable, braces: disable, commas: disable}}']
+        # Issue 501: captured serializers use valid indentless YAML sequences.
+        # check-yaml still validates all four files; only style is exempted.
+        exclude: |
+          (?x)^(
+            \.dev/tasks/archive/TASK-WF-planTheFixForIss-20261123-180531/artifacts/reflect-pre-20261123181244/(artifacts/input-snapshot|return-contract)\.yaml|
+            \.dev/tasks/done/TASK-WF-planTheFixForIss-20261123-185337/artifacts/repaired-cli/return-contract\.yaml|
+            \.dev/troubleshoot/bug-swarm-refactor-find-recommends-unavailable-20261123170314/stub-run/return-contract\.yaml
+          )$
+
+  # Shell script linting
+  - repo: https://github.com/shellcheck-py/shellcheck-py
+    rev: v0.9.0.6
+    hooks:
+      - id: shellcheck
+        args: ['--severity=warning']
+        exclude: '^tests/troubleshoot/fixtures/'
+
+  # Python formatting — mirrors the CI gate (`ruff format --check src/ tests/`
+  # in quick-check.yml and test.yml). `rev` MUST equal the `ruff==` pin in
+  # pyproject.toml: ruff's formatter output is version-sensitive, so a skewed
+  # hook would format differently from CI.
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.15.20
+    hooks:
+      - id: ruff-format
+        files: '^(src|tests)/'
+
+  # AC11 / R-017 / T01.20 — source-of-truth discipline gate
+  # Rejects generated `.claude/` mirrors on the commit path. Full mirror drift
+  # remains available via `make verify-sync`, but pre-commit must not require
+  # staging generated mirrors when this repository edits its own src/ sources.
+  - repo: local
+    hooks:
+      - id: block-claude-generated-mirrors
+        name: Block generated .claude mirror commits (AC11)
+        entry: scripts/precommit_block_claude_mirrors.sh
+        language: script
+        pass_filenames: false
+        files: '^\.claude/(skills|agents|commands|hooks|templates)/'
+
+  # MIG-001 / R-138 / T08.04 — bare-review migration mirror-parity gate.
+  # Narrowed local check that fires when src/superclaude/skills/sc-bare-review/
+  # is staged. Asserts the .claude/skills/sc-bare-review/ mirror matches src
+  # so the migrating skill cannot drift during the thin-caller rewrite. CI
+  # continues to run `make verify-sync` as the authoritative cross-component
+  # gate. See docs/dev/migration-skill.md.
+  - repo: local
+    hooks:
+      - id: verify-bare-review-mirror-matches-src
+        name: Verify bare-review src ↔ mirror parity (MIG-001)
+        entry: scripts/precommit_verify_bare_review_sync.sh
+        language: script
+        pass_filenames: false
+        files: '^src/superclaude/skills/sc-bare-review/'
+
+# Global settings
+default_stages: [commit]
+fail_fast: false

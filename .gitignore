@@ -1,0 +1,273 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+pip-wheel-metadata/
+share/python-wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+MANIFEST
+
+# PyPI Publishing
+*.whl
+*.tar.gz
+twine.log
+.twine/
+
+# PyInstaller
+*.manifest
+*.spec
+
+# Unit test / coverage reports
+htmlcov/
+.tox/
+.nox/
+.coverage
+.coverage.*
+.cache
+nosetests.xml
+coverage.xml
+*.cover
+*.py,cover
+.hypothesis/
+.pytest_cache/
+
+# Virtual environments
+venv/
+env/
+ENV/
+env.bak/
+venv.bak/
+.venv/
+
+# IDEs and editors
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+*.sublime-project
+*.sublime-workspace
+
+# OS specific
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db
+Desktop.ini
+
+# Logs
+logs/
+*.log
+# Canonical evidence-pack fixtures asserted by tests/audit/*CanonicalFixtureParity*.
+# The blanket *.log rule above otherwise leaves them untracked -> clean CI checkouts fail.
+!.dev/releases/**/artifacts/**/fixture-*.log
+# .dev/tasks/ is always staged (owner rule): the log rules above must not hide package evidence.
+!.dev/tasks/**/logs/
+!.dev/tasks/**/*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# Node.js (if any frontend components)
+node_modules/
+npm-debug.log
+yarn-error.log
+
+# Jupyter Notebook
+.ipynb_checkpoints
+
+# pyenv
+.python-version
+
+# pipenv
+Pipfile.lock
+
+# Poetry
+poetry.lock
+
+# Claude Code - only ignore user-specific files
+.claude/history/
+.claude/cache/
+.claude/*.lock
+
+# SuperClaude specific
+.serena/
+.superclaude/
+*.backup
+*.bak
+
+# Project specific
+Tests/
+# Git matches the line above case-sensitively, so tests/ stays tracked.
+# Tools that read .gitignore case-insensitively (codegraph's matcher) would
+# also drop tests/; this negation keeps it in their scope. No-op for Git.
+!tests/
+temp/
+tmp/
+.cache/
+.claude/*
+!.claude/settings.json
+# (R3) Lookup-cache tracked artifacts — user-authorized exception (merged-requirements.md Gitignore Exception)
+!.claude/cache/
+.claude/cache/*
+!.claude/cache/sc-recommend-lookup.yaml
+!.claude/cache/sc-recommend-plugin.yaml
+!.claude/cache/eval-runs/
+!.claude/cache/eval-runs/**
+# Re-ignore high-churn per-session telemetry
+.claude/cache/sc-recommend-events.jsonl
+
+# Build artifacts
+*.tar.gz
+*.zip
+*.dmg
+*.pkg
+*.deb
+*.rpm
+
+# Documentation builds
+docs/_build/
+site/
+
+# Temporary files
+*.tmp
+*.temp
+.temp/
+
+# Security & API Keys
+.env
+.env.local
+.env.*.local
+.pypirc
+secrets/
+private/
+*.key
+*.pem
+*.p12
+*.pfx
+
+# PyPI & Package Management
+uv.lock
+Pipfile.lock
+poetry.lock
+requirements-dev.txt
+requirements-test.txt
+
+# Development Tools
+.mypy_cache/
+.ruff_cache/
+.black/
+.isort.cfg
+.flake8
+pyrightconfig.json
+.pylintrc
+
+# Publishing & Release
+PYPI_SETUP_COMPLETE.md
+release-notes/
+changelog-temp/
+
+# Build artifacts (additional)
+*.deb
+*.rpm
+*.dmg
+*.pkg
+*.msi
+*.exe
+
+# IDE & Editor specific
+.vscode/settings.json
+.vscode/launch.json
+.idea/workspace.xml
+.idea/tasks.xml
+*.sublime-project
+*.sublime-workspace
+
+# System & OS
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+
+# Personal files
+CRUSH.md
+TODO.txt
+
+# Development artifacts (should not be in repo)
+package-lock.json
+uv.lock
+
+# Skill eval workspaces must live in .dev/eval-workspaces/ -- see .dev/README.md
+.claude/skills/*-workspace/
+
+# Defensive guards added by TASK-RF-20260518-181333 (repo cleanup pre PR split)
+# Version-string typo guard: prevents shell-redirect typos like `> 0.20` from
+# committing a 0-byte file at repo root. Anchored to repo root only.
+/0.[0-9]*
+# PRD-skill CWD-default escape: PRD dry-run output dirs created at repo root
+# rather than in the expected .dev/ workspace. Anchored to repo root so that
+# legitimate uses inside .dev/eval-workspaces/ remain tracked. Source-code
+# fix is a follow-up task.
+/prd-*-test/
+/prd-test-*/
+/prd-dry-run-*/
+# Eval-runs workspace (research/eval scratch).
+.dev/eval-runs/
+# Retired worktree location: Orca creates project worktrees at its default location, outside the repository.
+# The entry stays so existing or leftover checkouts here are never staged.
+.dev/worktrees/
+# Sprint runner transient exitcode marker. Anchored to repo root only so that
+# in-tree archive/release artifacts under .dev/releases/ remain tracked.
+/.sprint-exitcode
+# sc:pr-submit operator-local run-logs + the probe-locked detection contract.
+# The shipped src/.../detection-contract.md stays locked:false (generic, distributable);
+# the operator's REAL locked contract + write-ahead run-logs are fork-specific and
+# NEVER tracked. (See sc-pr-submit-protocol; arm path = DetectionContract.for_arming().)
+.dev/pr-monitor/
+
+# Sprint runner transient state directory (post-FU-001 default). Holds
+# .sprint-exitcode and other ephemeral per-run state; never tracked.
+.dev/sprint-state/
+# superclaude sweep reports: dated, operator-local, never posted (WC-16). Never tracked.
+.dev/sweeps/
+# Kept worker return contracts (superclaude contract keep): operator-local copies, never tracked.
+.dev/run-contracts/
+# e2e-reflect harness sprint-state (same ephemeral exitcode/state, nested
+# under per-scenario test dirs). FU-001 forbids tracking .sprint-exitcode.
+.dev/e2e-reflect/**/sprint-state/
+# Sprint runner per-task stdout/stderr dumps. Routinely exceed the 1 MB
+# pre-commit large-file threshold; the manifest, execution-log, tasklists,
+# and verification artifacts in the same release directory remain tracked.
+.dev/releases/**/results/phase-*-task-*-output.txt
+
+# Active estimate-run pointer written by sc-issue-protocol's estimate_filter.py; read by the estimate guard hook, per checkout, never tracked.
+.dev/estimate-active-run.json
+
+# codegraph's per-checkout index (created by the codegraph SessionStart hook and
+# `codegraph init`). Its own .codegraph/.gitignore is `*` plus `!.gitignore`, so the
+# folder would still show as untracked and `git add -A` would commit that file.
+.codegraph/

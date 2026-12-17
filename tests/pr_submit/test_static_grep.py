@@ -1,0 +1,1096 @@
+"""Static-grep / core-purity tests (spec FR-1.3 / AC-9, §6.3).
+
+Repo pin (T-105, T-1101, D2, D3): `gh pr`/`gh repo` commands pin
+`--repo <owner/repo>` (or ARE the `gh repo view` resolution idiom used as the
+fallback); `gh api` paths are `repos/<owner/repo>/...` (gh api takes no --repo flag);
+`graphql` calls carry the repo in their query vars. The repo is RESOLVED at runtime
+(the origin remote URL first, fallback `gh repo view`), never a hardcoded fork — a BARE
+`gh pr`/`gh api` that would silently default onto an upstream parent is the defect.
+(The broad T-104 scan of every skill source was retired in 970c1236.) T-N50: the
+core-pure file set (state-machine.md, severity-routing.md, loop-guard.md AND
+fsm.py/severity_router.py/loop_guard.py) contains ZERO `gh`/`git` tokens. T-N40: no
+`--depth quick --fix` conflict is ever emitted. T-N41: the deterministic core never
+imports the anthropic SDK (FR-G1 ban).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+from pathlib import Path
+
+from superclaude.pr_submit import DetectionContract, classify
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+SKILL_DIR = REPO_ROOT / "src" / "superclaude" / "skills" / "sc-pr-submit-protocol"
+PR_SUBMIT_PKG = REPO_ROOT / "src" / "superclaude" / "pr_submit"
+
+# Real gh command invocations (not the substring "gh" in prose like "through").
+_GH_CMD = re.compile(r"\bgh\s+(pr|api|repo|release|run|auth|search|workflow)\b")
+# The `gh repo view` resolution idiom — the fallback when the origin remote has no URL.
+# It reads the CLI's default repo for this checkout (so downstream calls can pin
+# `--repo "$REPO"`); it has no target to misroute, so it counts as repo-scoped on its own.
+_REPO_RESOLVE = re.compile(r"\bgh\s+repo\s+view\b")
+# The T-N50 core-pure file set.
+CORE_PURE_FILES = [
+    SKILL_DIR / "refs" / "state-machine.md",
+    SKILL_DIR / "refs" / "severity-routing.md",
+    SKILL_DIR / "refs" / "loop-guard.md",
+    # V1.1: the auggie-fallback ref carries NO gh token (it documents the
+    # `> Skill sc:auggie-review-protocol` invocation + a flag table, not a gh api call),
+    # so it joins the zero-token set. The gh-BEARING review-retrigger.md + retrigger-review.sh
+    # are DELIBERATELY excluded (covered by the T-1101 fork-pin test instead) —
+    # mirroring how thread-reply.md / augment-poll.md are excluded for the same reason.
+    SKILL_DIR / "refs" / "auggie-fallback.md",
+    PR_SUBMIT_PKG / "fsm.py",
+    PR_SUBMIT_PKG / "severity_router.py",
+    PR_SUBMIT_PKG / "loop_guard.py",
+    PR_SUBMIT_PKG / "ci.py",
+    # issue #305: the conflict core is pure (no version-control tokens)
+    PR_SUBMIT_PKG / "conflicts.py",
+    # issue #375: the merge-guard core is pure (no version-control tokens)
+    PR_SUBMIT_PKG / "merge_guard.py",
+]
+
+AUGGIE_REVIEW_CMD = REPO_ROOT / "src" / "superclaude" / "commands" / "auggie-review.md"
+AUGGIE_REVIEW_SKILL = (
+    REPO_ROOT
+    / "src"
+    / "superclaude"
+    / "skills"
+    / "sc-auggie-review-protocol"
+    / "SKILL.md"
+)
+RETRIGGER_SCRIPT = SKILL_DIR / "scripts" / "retrigger-review.sh"
+REVIEW_RETRIGGER_REF = SKILL_DIR / "refs" / "review-retrigger.md"
+AUGGIE_FALLBACK_REF = SKILL_DIR / "refs" / "auggie-fallback.md"
+
+
+def _command_lines(path: Path):
+    """Yield (lineno, logical_line) for ACTUAL command lines (not prose / comments).
+
+    - `.sh`: skip comment lines (leading `#`); join backslash line-continuations so a
+      multi-line `gh api ... \\` command is checked as one logical line.
+    - `.md`: only lines INSIDE fenced ``` code blocks (real command examples), never
+      prose mentions of `gh` in backticks.
+    """
+    raw = path.read_text(encoding="utf-8").splitlines()
+    if path.suffix == ".sh":
+        out, buf, start = [], "", 0
+        for i, line in enumerate(raw, 1):
+            stripped = line.strip()
+            if not buf and stripped.startswith("#"):
+                continue
+            if not buf:
+                start = i
+            if line.rstrip().endswith("\\"):
+                buf += line.rstrip()[:-1] + " "
+                continue
+            out.append((start, buf + line))
+            buf = ""
+        if buf:
+            out.append((start, buf))
+        return out
+    # .md — only fenced code blocks
+    out, in_fence = [], False
+    for i, line in enumerate(raw, 1):
+        if line.lstrip().startswith("```"):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            out.append((i, line))
+    return out
+
+
+def _repo_scoped(line: str) -> bool:
+    """A gh command line is repo-scoped if it pins a whole-token ``--repo``, is a
+    ``gh api`` call carrying a ``repos/<owner/repo>/`` path or ``graphql``, or IS the
+    ``gh repo view`` resolution idiom.
+
+    This is the generalized safety property: the prior implementation required the
+    literal fork slug, but the repo is now RESOLVED at runtime — so "scoped" means the
+    call carries an explicit repo reference (computed, not bare), never a hardcoded
+    owner/repo. A bare `gh pr`/`gh api` with none of these would silently default onto
+    an upstream parent → the defect.
+
+    The match is structure-anchored, NOT a loose substring (D3 hardening): a trailing
+    ``#`` comment is stripped first (so ``gh pr create … # see repos/docs`` does NOT
+    pass), ``--repo`` is matched as a whole token (so ``--reposcope`` does NOT pass), and
+    ``repos/``/``graphql`` only count when they ride on an actual ``gh api`` command (so
+    an incidental ``# graphql`` mention does NOT pass). These three holes were real
+    bypasses of the prior unanchored ``in``-substring predicate.
+    """
+    code = re.sub(r"\s+#.*$", "", line)  # strip a trailing shell / markdown comment
+    if re.search(r"--repo\b", code):  # whole-token --repo (gh pr / gh repo)
+        return True
+    if _REPO_RESOLVE.search(code) is not None:  # the `gh repo view` resolution idiom
+        return True
+    # repos/ path or graphql must be on an actual `gh api` invocation, not anywhere.
+    if re.search(r"\bgh\s+api\b", code) and ("repos/" in code or "graphql" in code):
+        return True
+    return False
+
+
+def test_tn50_core_pure_no_gh_git_tokens():
+    """T-N50: the core-pure file set contains ZERO `gh`/`git` tokens (NFR-6 / AC-9)."""
+    token = re.compile(r"\bgh\b|\bgit\b")
+    offenders: list[str] = []
+    for path in CORE_PURE_FILES:
+        assert path.exists(), f"core-pure file missing: {path}"
+        for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            if token.search(line):
+                offenders.append(
+                    f"{path.relative_to(REPO_ROOT)}:{lineno}: {line.strip()}"
+                )
+    assert not offenders, "gh/git tokens in core-pure files:\n" + "\n".join(offenders)
+
+
+def test_tn41_core_never_imports_anthropic():
+    """T-N41: the deterministic core never imports the anthropic SDK (FR-G1 ban)."""
+    offenders: list[str] = []
+    for path in PR_SUBMIT_PKG.glob("*.py"):
+        for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            if re.search(r"^\s*(import|from)\s+anthropic\b", line):
+                offenders.append(
+                    f"{path.relative_to(REPO_ROOT)}:{lineno}: {line.strip()}"
+                )
+    assert not offenders, "anthropic import in core:\n" + "\n".join(offenders)
+
+
+POLL_SCRIPT = (
+    REPO_ROOT
+    / "src/superclaude/skills/sc-pr-submit-protocol/scripts/poll-augment-review.sh"
+)
+
+
+def test_t105_runtime_repo_pin():
+    """T-105 (FR-1.3 / AC-7): the poll script's RUNTIME gh commands pin the RESOLVED repo.
+
+    T-105 asserts the ACTUAL gh invocations the poll script will run at runtime carry a COMPUTED repo pin —
+    every `gh pr` line includes `--repo` (the resolved `$REPO`, never bare), and every
+    `gh api` line targets a `repos/.../` path or `graphql` (`gh api` takes no `--repo`
+    flag). The de-hardcoding generalizes the prior literal-fork pin to a resolved pin:
+    the script first RESOLVES the repo (the origin remote, fallback `gh repo view`)
+    and threads it through every call. This guards FM-11 / the PR-target
+    discipline at the level of the commands actually executed, not just prose.
+    """
+    assert POLL_SCRIPT.exists(), f"poll script missing: {POLL_SCRIPT}"
+    # The script MUST resolve the target repo at runtime (the de-hardcoding mechanism) —
+    # never assume a literal owner/repo.
+    script_text = POLL_SCRIPT.read_text(encoding="utf-8")
+    assert "git remote get-url origin" in script_text, (
+        "poll script does not resolve the target repo (expected `git remote get-url origin`)"
+    )
+
+    pr_lines: list[str] = []
+    api_lines: list[str] = []
+    for _lineno, line in _command_lines(POLL_SCRIPT):
+        if re.search(r"\bgh\s+pr\b", line):
+            pr_lines.append(line)
+        if re.search(r"\bgh\s+api\b", line):
+            api_lines.append(line)
+
+    # The script MUST issue at least one gh pr and one gh api call at runtime.
+    assert pr_lines, "no runtime `gh pr` command found in the poll script"
+    assert api_lines, "no runtime `gh api` command found in the poll script"
+
+    pr_offenders = [line.strip() for line in pr_lines if "--repo" not in line]
+    assert not pr_offenders, (
+        "runtime `gh pr` lines missing a `--repo <resolved>` pin (bare → upstream-default risk):\n"
+        + "\n".join(pr_offenders)
+    )
+
+    api_offenders = [
+        line.strip()
+        for line in api_lines
+        if "repos/" not in line and "graphql" not in line
+    ]
+    assert not api_offenders, (
+        "runtime `gh api` lines not pinned to a repos/<owner/repo>/ path or graphql:\n"
+        + "\n".join(api_offenders)
+    )
+
+
+def test_tn51_run_log_redacts_credentials_static():
+    """T-N51 (NFR-7, static): run_log.py defines redaction patterns for token/credential scrubbing."""
+    text = (PR_SUBMIT_PKG / "run_log.py").read_text(encoding="utf-8")
+    assert "_REDACTION_PATTERNS" in text
+    assert "[REDACTED]" in text
+
+
+# --- V1.1 static gates (FR-8/FR-9, addendum §6.5) ----------------------------
+
+
+def test_t1101_retrigger_gh_is_repo_scoped():
+    """T-1101 (FR-8): every gh command in the gh-BEARING re-trigger surfaces
+    (review-retrigger.md + retrigger-review.sh) is REPO-PINNED to the resolved
+    `repos/<owner/repo>/...` (NOT bare gh api, NOT an upstream parent).
+
+    These two files carry a gh token by design (the issue-comment POST surface), so they
+    live on the repo-pin path, NOT the zero-token T-N50 set.
+    """
+    offenders: list[str] = []
+    for path in (REVIEW_RETRIGGER_REF, RETRIGGER_SCRIPT):
+        assert path.exists(), f"re-trigger surface missing: {path}"
+        for lineno, line in _command_lines(path):
+            if _GH_CMD.search(line) and not _repo_scoped(line):
+                offenders.append(
+                    f"{path.relative_to(REPO_ROOT)}:{lineno}: {line.strip()}"
+                )
+    assert not offenders, "Unscoped gh in re-trigger surfaces:\n" + "\n".join(offenders)
+
+
+def test_skill_pins_inv_s1_silence_rerequest_tokens():
+    """SKILL attended loop must pin INV-S1 kwargs so S5C cannot re-POST every poll."""
+    skill = (SKILL_DIR / "SKILL.md").read_text(encoding="utf-8")
+    assert 'check_idempotent("silence_rerequest_invoked"' in skill
+    assert "rerequested=" in skill
+    assert "rerequested_at=" in skill
+
+
+def test_t1105_retrigger_token_in_script_not_core():
+    """T-1105 (FR-8): the `auggie review` POST token lives in the bash script, while the
+    FSM (the posting-decision core) holds NO hard-coded trigger literal — the FSM decides
+    WHETHER/WHEN to re-trigger via the `do_retrigger` seam; the script carries the token.
+
+    NOTE: `detection.py`'s `accepted_trigger_phrases` legitimately contains the phrases for
+    DETECTION (recognizing an operator/App trigger), which is the contract's RECOGNITION
+    side — distinct from the POSTING side this test guards. So this test scopes to fsm.py.
+    """
+    script = RETRIGGER_SCRIPT.read_text(encoding="utf-8")
+    assert "auggie review" in script  # the script emits the trigger token
+    # The FSM must NOT hard-code the POSTED trigger literal.
+    fsm_src = (PR_SUBMIT_PKG / "fsm.py").read_text(encoding="utf-8").lower()
+    assert "auggie review" not in fsm_src, "hard-coded trigger literal in fsm.py"
+
+
+def test_t1115_auggie_fallback_flag_parity():
+    """T-1115 (FR-9.3): the auggie-fallback ref's invocation flag string matches the
+    flags the auggie-review command actually defines (no drift)."""
+    fallback = AUGGIE_FALLBACK_REF.read_text(encoding="utf-8")
+    pr_submit_skill = (SKILL_DIR / "SKILL.md").read_text(encoding="utf-8")
+    cmd = AUGGIE_REVIEW_CMD.read_text(encoding="utf-8")
+    flag_string = "--depth quick --remediation-offer"
+    # The byte-exact fallback invocation string is present in the ref and the canonical
+    # Wave 6b skill text.
+    assert flag_string in fallback
+    assert flag_string in pr_submit_skill
+    # Each flag the ref uses is a REAL option defined in auggie-review.md's option TABLE
+    # (binding, not loose substring): every flag appears as a `| `--flag`` ...` table row.
+    for flag in ("--depth", "--remediation-offer"):
+        assert f"| `{flag}`" in cmd, (
+            f"fallback flag {flag!r} is not a defined option row in auggie-review.md"
+        )
+    # `--depth quick`: `quick` must be an accepted VALUE on the --depth option row.
+    depth_row = next(
+        (ln for ln in cmd.splitlines() if ln.strip().startswith("| `--depth`")), ""
+    )
+    assert "quick" in depth_row, "`quick` is not an accepted value on the --depth row"
+    # The command's documented default model must match the protocol default.
+    model_row = next(
+        (ln for ln in cmd.splitlines() if ln.strip().startswith("| `--auggie-model`")),
+        "",
+    )
+    assert "`prism-b`" in model_row, (
+        "prism-b is not the documented --auggie-model default"
+    )
+    # The INVOCATION itself must NOT pass --no-post-pr and must NOT pass --auggie-model
+    # (fallback inherits /sc:auggie-review's default model). The ref may MENTION either
+    # flag in prose; guard only the actual fenced/inline `> Skill ...` command text.
+    invocation_lines = [
+        ln.strip()
+        for ln in fallback.splitlines()
+        if ln.strip().startswith("> Skill sc:auggie-review-protocol")
+    ]
+    invocation_lines += re.findall(
+        r"`(> Skill sc:auggie-review-protocol[^`]*)`", pr_submit_skill
+    )
+    assert invocation_lines, "no fallback invocation found in fallback docs or skill"
+    for ln in invocation_lines:
+        assert "--no-post-pr" not in ln, f"invocation passes --no-post-pr: {ln}"
+        assert "--auggie-model" not in ln, f"invocation passes --auggie-model: {ln}"
+
+
+def test_auggie_review_protocol_defaults_to_prism_b():
+    """The primary /sc:auggie-review Auggie invocation defaults to prism-b."""
+    skill = AUGGIE_REVIEW_SKILL.read_text(encoding="utf-8")
+    assert '--model "${AUGGIE_MODEL:-prism-b}"' in skill
+    assert '${AUGGIE_MODEL:+--model "$AUGGIE_MODEL"}' not in skill
+
+
+def test_poll_script_fetches_issue_and_inline_comments_without_pr_view_comments():
+    """Poll script emits issue comments plus inline comments, not gh-pr-view comments."""
+    script = POLL_SCRIPT.read_text(encoding="utf-8")
+    assert 'gh api "repos/${REPO}/issues/${PR}/comments"' in script
+    assert 'gh api "repos/${REPO}/pulls/${PR}/comments"' in script
+    pr_view_lines = [
+        line for _lineno, line in _command_lines(POLL_SCRIPT) if "gh pr view" in line
+    ]
+    assert pr_view_lines
+    assert all("comments" not in line for line in pr_view_lines)
+    assert "($issue_comments[0] // []) + ($inline_comments[0] // [])" in script
+    assert "(.comments // [])" not in script
+    assert "--slurpfile issue_comments" in script
+    assert "--slurpfile inline_comments" in script
+    assert "--argjson issue_comments" not in script
+    assert "--argjson inline_comments" not in script
+
+
+def test_poll_script_stubbed_issue_comments_classify_declined(tmp_path):
+    """A stubbed poll emits REST issue comments that the pure classifier recognizes as declined."""
+    gh = tmp_path / "gh"
+    gh.write_text(
+        """#!/usr/bin/env bash
+set -euo pipefail
+if [ "$1" = "repo" ]; then
+  printf '{"nameWithOwner":"IronbellyOrg/IronClaude"}'
+elif [ "$1" = "pr" ]; then
+  printf '{"number":188,"url":"https://example.test/pr/188","headRefName":"fix/x","headRefOid":"13d246ec9e0d5aad4b6ea70529bebd9496a776e5","baseRefName":"master","reviews":[]}'
+elif [ "$1" = "api" ] && [[ "$2" == *"/issues/188/comments" ]]; then
+  printf '%s' '[{"user":{"login":"augmentcode[bot]"},"body":"This PR is abnormally large; comment \\\"**_augment review_**\\\" to continue.","id":18801}]'
+elif [ "$1" = "api" ] && [[ "$2" == *"/pulls/188/comments" || "$2" == *"/pulls/188/reviews" ]]; then
+  printf '[]'
+elif [ "$1" = "api" ] && [ "$2" = "graphql" ]; then
+  printf '%s' '{"data":{"repository":{"pullRequest":{"headRefOid":"13d246ec9e0d5aad4b6ea70529bebd9496a776e5","reviewThreads":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[]}}}}}'
+else
+  printf 'unexpected gh call: %s\\n' "$*" >&2
+  exit 1
+fi
+""",
+        encoding="utf-8",
+    )
+    gh.chmod(0o755)
+    env = {**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}"}
+    result = subprocess.run(
+        [str(POLL_SCRIPT), "--pr", "188", "--repo", "IronbellyOrg/IronClaude"],
+        text=True,
+        capture_output=True,
+        env=env,
+        timeout=10,
+        check=True,
+    )
+    payload = json.loads(result.stdout)
+    contract = DetectionContract(
+        augment_bot_login="augmentcode[bot]",
+        augment_app_slug="augmentcode",
+        locked=True,
+    )
+    assert classify(payload, contract) == "declined"
+
+
+def test_poll_script_large_inline_comments_no_argmax(tmp_path):
+    """Inline comment JSON must not be passed as jq --argjson argv (ARG_MAX on busy PRs)."""
+    blob = "x" * 2_000_000
+    inline_path = tmp_path / "inline.json"
+    inline_path.write_text(
+        json.dumps(
+            [
+                {
+                    "id": 1,
+                    "path": "a.md",
+                    "line": 1,
+                    "user": {"login": "augmentcode[bot]"},
+                    "body": blob,
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+    gh = tmp_path / "gh"
+    gh.write_text(
+        f"""#!/usr/bin/env bash
+set -euo pipefail
+if [ "$1" = "repo" ]; then
+  printf '{{"nameWithOwner":"IronbellyOrg/IronClaude"}}'
+elif [ "$1" = "pr" ]; then
+  printf '{{"number":238,"url":"https://example.test/pr/238","headRefName":"fix/x","headRefOid":"13d246ec9e0d5aad4b6ea70529bebd9496a776e5","baseRefName":"master","reviews":[]}}'
+elif [ "$1" = "api" ] && [[ "$2" == *"/issues/238/comments" ]]; then
+  printf '[]'
+elif [ "$1" = "api" ] && [[ "$2" == *"/pulls/238/comments" ]]; then
+  cat {inline_path}
+elif [ "$1" = "api" ] && [[ "$2" == *"/pulls/238/reviews" ]]; then
+  printf '[]'
+elif [ "$1" = "api" ] && [ "$2" = "graphql" ]; then
+  printf '%s' '{{"data":{{"repository":{{"pullRequest":{{"headRefOid":"13d246ec9e0d5aad4b6ea70529bebd9496a776e5","reviewThreads":{{"pageInfo":{{"hasNextPage":false,"endCursor":null}},"nodes":[]}}}}}}}}}}'
+else
+  printf 'unexpected gh call: %s\\n' "$*" >&2
+  exit 1
+fi
+""",
+        encoding="utf-8",
+    )
+    gh.chmod(0o755)
+    env = {**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}"}
+    result = subprocess.run(
+        [str(POLL_SCRIPT), "--pr", "238", "--repo", "IronbellyOrg/IronClaude"],
+        text=True,
+        capture_output=True,
+        env=env,
+        timeout=30,
+        check=True,
+    )
+    payload = json.loads(result.stdout)
+    assert payload["pr"] == 238
+    assert len(payload["comments"]) == 1
+    assert len(payload["comments"][0]["body"]) == 2_000_000
+
+
+def test_ci_poll_script_rejects_gh_without_checks_json(tmp_path):
+    """A gh whose `pr checks --help` lacks `--json` (e.g. 2.45) must fail fast with exit 2
+    and no JSON line — never a fail-soft `polling` (loop to timeout) or `clean`."""
+    calls = tmp_path / "calls.log"
+    gh = tmp_path / "gh"
+    gh.write_text(
+        f"""#!/usr/bin/env bash
+printf '%s\\n' "$*" >> {calls}
+case " $* " in
+  *" --help "*) printf 'FLAGS\\n  --required  Only show required checks\\n' ;;
+  *) printf 'unexpected gh call: %s\\n' "$*" >&2; exit 1 ;;
+esac
+""",
+        encoding="utf-8",
+    )
+    gh.chmod(0o755)
+    env = {**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}"}
+    result = subprocess.run(
+        [
+            str(SKILL_DIR / "scripts" / "poll-ci-checks.sh"),
+            "--pr",
+            "238",
+            "--repo",
+            "IronbellyOrg/IronClaude",
+        ],
+        text=True,
+        capture_output=True,
+        env=env,
+        timeout=30,
+    )
+    assert result.returncode == 2
+    assert result.stdout == ""
+    assert "gh pr checks --json" in result.stderr
+    # Only the capability probe ran; no PR/check query was attempted.
+    assert calls.read_text(encoding="utf-8").splitlines() == [
+        "pr checks --repo IronbellyOrg/IronClaude --help"
+    ]
+
+
+# --- D2: $REPO origin-URL resolution (sed) ----------------------------------
+
+_RESOLUTION_SCRIPTS = (
+    SKILL_DIR / "scripts" / "poll-augment-review.sh",
+    SKILL_DIR / "scripts" / "poll-ci-checks.sh",
+    SKILL_DIR / "scripts" / "retrigger-review.sh",
+    SKILL_DIR / "scripts" / "reply-resolve-thread.sh",
+    SKILL_DIR / "scripts" / "set-draft-state.sh",
+)
+
+# Every remote-URL shape `git remote get-url origin` can emit, → the expected owner/repo.
+_REMOTE_URL_FORMS = {
+    "https://github.com/acme/widgets.git": "acme/widgets",
+    "https://github.com/acme/widgets": "acme/widgets",
+    "git@github.com:acme/widgets.git": "acme/widgets",  # scp-style ssh
+    "ssh://git@github.com/acme/widgets.git": "acme/widgets",  # url-style ssh (D2 fix)
+    "git@gitlab.com:acme/widgets.git": "acme/widgets",  # non-github host
+}
+
+
+def test_repo_resolution_sed_handles_all_url_forms():
+    """D2: the $REPO origin-URL `sed` program in each script must resolve EVERY
+    remote-URL shape to a clean `owner/repo` — including url-style ssh (`ssh://…`), which
+    the pre-D2 sed left as a malformed non-empty value that slipped past the empty-guard.
+
+    The sed program is EXTRACTED from each script (not hardcoded here) so the test tracks
+    the real resolution logic and cannot silently drift from it.
+    """
+    sed_re = re.compile(r"sed -E '([^']*)'")
+    for script in _RESOLUTION_SCRIPTS:
+        assert script.exists(), f"resolution script missing: {script}"
+        match = next(
+            (
+                sed_re.search(line)
+                for line in script.read_text(encoding="utf-8").splitlines()
+                if "git remote get-url origin" in line and sed_re.search(line)
+            ),
+            None,
+        )
+        assert match, f"no `sed -E '…'` origin-URL resolution found in {script.name}"
+        program = match.group(1)
+        for url, expected in _REMOTE_URL_FORMS.items():
+            result = subprocess.run(
+                ["sed", "-E", program],
+                input=url,
+                text=True,
+                capture_output=True,
+                timeout=5,
+            )
+            got = result.stdout.strip()
+            assert got == expected, (
+                f"{script.name}: sed resolved {url!r} → {got!r}, expected {expected!r}"
+            )
+
+
+def test_repo_resolution_prefers_origin_over_gh_default():
+    """The $REPO fallback reads the origin remote BEFORE `gh repo view`: gh prefers an
+    `upstream` remote, so asking it first could target the public parent of a fork."""
+    for script in _RESOLUTION_SCRIPTS:
+        lines = script.read_text(encoding="utf-8").splitlines()
+        origin_at = next(
+            i
+            for i, line in enumerate(lines)
+            if line.lstrip().startswith(("REPO=", "[ -n"))
+            and "git remote get-url origin" in line
+        )
+        gh_view_at = next(
+            i
+            for i, line in enumerate(lines)
+            if line.lstrip().startswith(("REPO=", "[ -n"))
+            and "gh repo view --json nameWithOwner" in line
+        )
+        assert origin_at < gh_view_at, (
+            f"{script.name}: `gh repo view` is tried before the origin remote"
+        )
+
+
+def _run_resolution(script: Path, tmp_path: Path, git_body: str) -> str:
+    """Run a script's two $REPO resolution lines under its own `set -euo pipefail`,
+    with stub `git` / `gh` on PATH (`gh repo view` answers the upstream parent)."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(exist_ok=True)
+    for name, body in (
+        ("git", git_body),
+        ("gh", 'printf "%s\\n" "upstream/parent"'),
+    ):
+        stub = bin_dir / name
+        stub.write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
+        stub.chmod(0o755)
+    lines = [
+        line
+        for line in script.read_text(encoding="utf-8").splitlines()
+        if line.lstrip().startswith(("REPO=", "[ -n"))
+        and ("git remote get-url origin" in line or "gh repo view" in line)
+    ]
+    program = "set -euo pipefail\nREPO=''\n" + "\n".join(lines) + '\necho "$REPO"\n'
+    result = subprocess.run(
+        ["bash", "-c", program],
+        env={**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"},
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    assert result.returncode == 0, f"{script.name}: resolution aborted: {result.stderr}"
+    return result.stdout.strip()
+
+
+def test_repo_resolution_runs_origin_first_then_falls_back(tmp_path):
+    """Origin wins over gh's default repo, and a failing origin lookup falls through to
+    `gh repo view` instead of aborting the script under `set -euo pipefail`."""
+    for script in _RESOLUTION_SCRIPTS:
+        with_origin = _run_resolution(
+            script, tmp_path, 'echo "https://github.com/acme/widgets.git"'
+        )
+        assert with_origin == "acme/widgets", f"{script.name}: got {with_origin!r}"
+        no_origin = _run_resolution(script, tmp_path, "exit 2")
+        assert no_origin == "upstream/parent", f"{script.name}: got {no_origin!r}"
+
+
+# --- D3: _repo_scoped is structure-anchored, not a loose substring ----------
+
+
+def test_repo_scoped_rejects_bare_gh_bypasses():
+    """D3: the tightened `_repo_scoped` must REJECT bare/upstream-defaulting gh lines that
+    the prior unanchored `in`-substring predicate let through, while still ACCEPTING every
+    genuinely repo-scoped form."""
+    # Bare gh defects that MUST NOT be classified as scoped (these were real bypasses):
+    bypasses = [
+        "gh pr create --base x --head y  # see repos/docs",  # trailing-comment repos/
+        "gh pr create --reposcope foo",  # --repo as a substring of --reposcope
+        "gh pr merge 42 --merge  # graphql endpoint",  # incidental graphql in a comment
+        "gh pr create --title t --body b",  # genuinely bare (no scope at all)
+    ]
+    for line in bypasses:
+        assert _repo_scoped(line) is False, f"bare gh line wrongly scoped: {line!r}"
+    # Genuinely scoped forms that MUST still pass:
+    scoped = [
+        'gh pr view "$PR" --repo "$REPO" --json number',
+        "gh pr view <N> --repo <owner/repo> --json number",
+        'gh api "repos/${REPO}/pulls/${PR}/comments"',
+        "gh api repos/<owner/repo>/pulls/<N>/reviews",
+        "gh api graphql -f query='...'",
+        'REPO="$(gh repo view --json nameWithOwner -q .nameWithOwner)"',
+    ]
+    for line in scoped:
+        assert _repo_scoped(line) is True, f"scoped gh line wrongly rejected: {line!r}"
+
+
+# --- Head binding (PR #287 review finding) ------------------------------------
+
+_SKILL_MD = SKILL_DIR / "SKILL.md"
+
+
+def test_skill_binds_checkout_and_push_target_to_pr_head():
+    """Wave 0 binds both the create and `--pr` paths to the PR head (L1+ only), and both
+    push sites (Wave 6 review-fix push, Wave 8 CI-fix push) push to the bound branch
+    behind a pre-push guard that runs before `push_decision`."""
+    text = _SKILL_MD.read_text(encoding="utf-8")
+    binding = text[text.index("**Wave 0 head binding (L1+ only") :]
+    binding = binding[: binding.index("\n- **Wave 1")]
+    for token in (
+        "after `gh pr create`, or on `--pr <N>` attach",
+        "--json headRefName,headRefOid,isCrossRepository",
+        "pr_head_ok(",
+        "HEAD_BRANCH := headRefName",
+        "pre_push_sha := headRefOid",
+        "`--resume` repeats this binding",
+        "pr_branch_ok(",
+        "Do not close the PR.",
+        # Resume after a crash: a landed push advances the stored SHA, a re-driven
+        # push is guarded first.
+        "its `target_sha` when the push landed (Branch A)",
+        "the re-driven push first runs the Wave 6 pre-push head guard",
+    ):
+        assert token in binding, f"Wave 0 head binding is missing {token!r}"
+    # L0 is untouched: the AC-1 sentence is still verbatim.
+    assert (
+        "At **L0 (`--monitor 0`)** the FSM never leaves `S0_IDLE` — open the PR and "
+        "return, byte-for-byte identical to today (AC-1)."
+    ) in text
+    # `--pr` never rebases a published head; the create path rebases only at L0; at L1+
+    # being behind is a Tier 0 report, not a STOP.
+    assert "with `--pr <N>`, at any level, do not rebase" in text
+    assert "rebase if behind `origin/<base>`" in text
+    assert "rebase if behind `origin/<base>` only at L0" in text
+    assert "Being behind the base branch is not a STOP at L1+" in text
+    assert "branch (`origin/<default-branch>`) on the create path" not in text
+    assert "| Wrong origin / wrong-owner URL |" in text
+    assert "| Behind base branch (create path at L1+, or `--pr`) |" in text
+    assert "reason `pr_head_mismatch`; nothing pushed; do NOT close the PR" in text
+
+    wave6 = text[text.index("- **Wave 6 (L3 only):**") :]
+    wave6 = wave6[: wave6.index("\n- **Wave 6b")]
+    guard = wave6.index("Pre-push head guard, before `push_decision`")
+    assert guard < wave6.index("The deterministic core DECIDES")
+    assert "pr_head_ok(<local branch>, pre_push_sha," in wave6
+    assert "never local HEAD" in wave6
+    assert "target_branch := HEAD_BRANCH" in wave6
+    assert "then set `pre_push_sha := target_sha`" in wave6
+    # The push carries only the cycle's fix commit: the parent check is part of the
+    # guard, after the head check and before `push_decision`.
+    parent = wave6.index("push_parent_ok(<parents>, pre_push_sha)")
+    assert wave6.index("pr_head_ok(<local branch>, pre_push_sha,") < parent
+    assert parent < wave6.index("The deterministic core DECIDES")
+    assert "`terminal_halted` (reason `push_range_mismatch`)" in wave6
+    assert (
+        "| The commit to push is not exactly one commit on top of the PR head" in text
+    )
+    assert "after Branch A, the guard's parent check stops the next push" in text
+    # One fix commit per cycle, made before the guard; the head check's own failure
+    # handling comes before the parent check; a zero-edit cycle skips the parent check.
+    fix_commit = wave6.index("**Fix commit:**")
+    assert fix_commit < wave6.index("Pre-push head guard, before `push_decision`")
+    assert "commit all of them as exactly one commit" in wave6
+    assert wave6.index("(reason `pr_head_mismatch`)") < parent
+    assert (
+        "Next, when the cycle applied edits (a zero-edit cycle has no fix commit"
+        in wave6
+    )
+
+    wave8 = text[text.index("- **Wave 8 (L1+") :]
+    assert (
+        "An L3 CI push runs the Wave 6 pre-push head guard and push triad with "
+        "`target_branch := HEAD_BRANCH`"
+    ) in wave8
+    assert "runs the guard's parent check (`push_parent_ok`)" in wave8
+
+    # A failed fix commit halts on its own reason; a crash re-drive skips the commit.
+    assert "`terminal_halted` (reason `fix_commit_failed`)" in wave6
+    assert "A crash re-drive (Branch B) skips this step" in wave6
+    assert (
+        "Branch B: skip the Wave 6 fix commit, set `target_sha` from the record" in text
+    )
+    assert "pre-push head guard with the record's `pre_push_sha`" in text
+    assert (
+        "| The fix touched a file with the operator's own pending changes, the fix "
+        "commit fails, or HEAD does not advance"
+    ) in text
+    # The fix commit contains only the edited files: never the whole tree, never
+    # anything else already staged, never the operator's own pending edits.
+    assert (
+        "staging only the files those edits changed (`git add -- <paths>`, "
+        "never `git add -A` or `git add .`"
+    ) in wave6
+    assert "committing with `git commit --only -- <paths>`" in wave6
+    # Operator files pending before the cycle's first edit (snapshot once, untracked
+    # included) are refused at commit time; a halted cycle touches no thread.
+    # The snapshot is taken once per cycle in Wave 4 (so the skill may re-edit its
+    # own files) and lists every untracked file, not collapsed directories.
+    wave4 = text[text.index("- **Wave 4:**") :]
+    wave4 = wave4[: wave4.index("\n- **Wave 5")]
+    assert (
+        "Before the cycle's first edit, record the operator's pending files "
+        "(`git status --porcelain=v1 -z --untracked-files=all`"
+    ) in wave4
+    # Checked before `git add`, so a halt leaves the operator's index untouched.
+    assert (
+        "Before staging anything (before the `git add` above), if a path to commit "
+        "is in `OPERATOR_PENDING`"
+    ) in wave6
+    assert "The fix touched files that had your own uncommitted changes: <paths>" in (
+        wave6
+    )
+    assert "separate them by hand (do not discard the files)" in wave6
+    assert "A halted cycle replies to and resolves no thread." in wave6
+    # The operator messages for both halts are pinned, including the recovery steps.
+    assert "The fix commit failed (<error>). Nothing was pushed" in wave6
+    assert "Fix the cause, then either commit and push the fix yourself" in wave6
+    assert "make your checkout equal the new PR head, then re-run" in wave6
+    assert "When this cycle made a fix commit, the message adds:" in wave6
+    assert "This cycle's fixes are in local commit <target_sha>" in wave6
+    assert "the fixes are still in your working tree" not in wave6
+
+    raw = (SKILL_DIR / "refs" / "state-machine.md").read_text(encoding="utf-8")
+    # Compare as prose: the blockquote's hand-wrapping is not part of the contract.
+    machine = " ".join(raw.replace("\n> ", " ").split())
+    assert "the commit to push must have exactly one parent, that same SHA" in machine
+    assert "The parent check applies only when the cycle applied edits" in machine
+    command = (
+        REPO_ROOT / "src" / "superclaude" / "commands" / "pr-submit.md"
+    ).read_text(encoding="utf-8")
+    will_not = command[command.index("**Will Not:**") :]
+    assert "push any commit besides the cycle's one fix commit" in will_not
+
+
+def test_skill_forbids_force_push():
+    text = _SKILL_MD.read_text(encoding="utf-8")
+    will_not = text[text.index("## Will Not Do") :]
+    assert "Force-push (`--force`, `--force-with-lease`, or a `+` refspec)" in will_not
+    # No push command in the skill directory force-pushes, in or outside backticks.
+    force = re.compile(r"\bgit push\b[^`\n]*?(\s--force\b|\s-f\b|\s\+\S)")
+    # The pattern itself must catch every force form and pass a plain push.
+    for forced in (
+        "git push --force origin a:b",
+        "git push --force-with-lease origin a:b",
+        "git push -f origin a:b",
+        "git push origin +a:b",
+    ):
+        assert force.search(forced), forced
+    assert force.search("git push origin <target_sha>:<target_branch>") is None
+    for path in SKILL_DIR.rglob("*"):
+        if path.is_file() and path.suffix in {".md", ".sh"}:
+            hit = force.search(path.read_text("utf-8"))
+            assert hit is None, (path, hit and hit.group(0))
+
+
+# --- Issue #305: merge-conflict cycles -----------------------------------------
+
+
+def _prose(path: Path) -> str:
+    """The file as prose: hand-wrapping and blockquote markers are not the contract."""
+    raw = path.read_text(encoding="utf-8")
+    return " ".join(raw.replace("\n> ", " ").split())
+
+
+def test_wait_only_sentences_name_the_one_sync_exception():
+    """INV-009 / FR-33: every wait-only sentence names the single Tier 1 sync push of
+    Wave 8a as the only push a wait-only path allows, and says it is not a fix."""
+    skill = _SKILL_MD.read_text(encoding="utf-8")
+    assert (
+        "the single Tier 1 sync push of Wave 8a (`SYNC_CAP = 1`) is the only push a "
+        "wait-only path allows, and it is not a fix"
+    ) in skill
+    machine = _prose(SKILL_DIR / "refs" / "state-machine.md")
+    assert (
+        "never an additional fix or fix push. The single exception is the one Tier 1 "
+        "sync push (5.2d), which is not a fix."
+    ) in machine
+    ci_poll = (SKILL_DIR / "refs" / "ci-poll.md").read_text(encoding="utf-8")
+    assert (
+        "the one Tier 1 sync push of Wave 8a is the only push allowed here, and it is "
+        "not a fix"
+    ) in ci_poll
+
+
+# --- Issue #361 (P3): refs/ci-poll.md documents merge_state and the late trigger --
+
+_CI_POLL_REF = SKILL_DIR / "refs" / "ci-poll.md"
+
+
+def test_ci_poll_documents_the_merge_state_object():
+    assert (
+        "The poll line also carries `merge_state`, an object "
+        '`{"mergeable": <string>, "status": <string>}` that holds GitHub\'s '
+        "`mergeable` and `mergeStateStatus` values and is appended after `checks`"
+    ) in _prose(_CI_POLL_REF)
+
+
+def test_ci_poll_says_a_failed_second_view_returns_the_early_return_payload():
+    assert (
+        "a failed second view of the PR, taken after the check queries, returns that "
+        "same early-return payload (`head_sha` empty, `checks` empty, "
+        "`state:polling`) so a stale first read is never reported."
+    ) in _prose(_CI_POLL_REF)
+
+
+def test_ci_poll_division_of_labour_names_merge_state():
+    assert (
+        "returns a coarse `state`, the raw `checks` array and GitHub's `merge_state`"
+    ) in _prose(_CI_POLL_REF)
+
+
+def test_ci_poll_pr_conflicting_sentence_points_at_the_late_trigger():
+    assert (
+        "A PR that turns conflicting while the wait runs is noticed through "
+        "`merge_state` instead (see Late conflict trigger (P3) below)"
+    ) in _prose(_CI_POLL_REF)
+
+
+def test_ci_poll_has_the_late_conflict_trigger_section():
+    assert (
+        "## Late conflict trigger (P3) On every poll the SKILL evaluates "
+        "`superclaude.pr_submit.conflicts.late_conflict_trigger(payload, "
+        "wait_sha=...)` before it acts on the classification."
+    ) in _prose(_CI_POLL_REF)
+
+
+# --- Issue #361 (P3): refs/state-machine.md section 5.2d names the late pass ----
+
+
+def test_state_machine_5_2d_names_the_late_trigger_sync():
+    machine = _prose(SKILL_DIR / "refs" / "state-machine.md")
+    assert (
+        "The same sync can also run once from the Wave 8 late trigger (`SKILL.md`), "
+        "still with no FSM edge, no round and no re-trigger: the cap counts a conflict "
+        "cycle whether or not it landed, so the late sync runs only when no conflict "
+        "cycle started earlier and the run has `--conflict-max-tier` of at least 1, at "
+        "every monitor level; only monitor 3 pushes, and monitors 1 and 2 act only "
+        "after `clean` or `report_only`."
+    ) in machine
+    # The section keeps its cap, counter and "never in push_count" statements.
+    assert "`SYNC_CAP = 1`" in machine
+    assert "`sync_push_count`, never in `push_count`" in machine
+
+
+def test_s5a_retrigger_widened_for_merge_cycles_only():
+    """P2 / QA-3a: the Wave 6 S5a re-trigger is widened only for a Tier 2 merge cycle;
+    the zero-edit fix-commit sentence and the state-machine parent-check sentence are
+    unchanged."""
+    text = _SKILL_MD.read_text(encoding="utf-8")
+    wave6 = text[text.index("- **Wave 6 (L3 only):**") :]
+    wave6 = wave6[: wave6.index("\n- **Wave 6b")]
+    assert (
+        "or is a Tier 2 merge cycle (push kind `merge`; "
+        "`superclaude.pr_submit.fsm.should_retrigger`)"
+    ) in wave6
+    # The widening sits inside the S5a sentence, after the applied-edits condition.
+    assert (
+        "AFTER resolve, and ONLY when this cycle applied edits (`applied_edits > 0`) "
+        "or is a Tier 2 merge cycle (push kind `merge`; "
+        "`superclaude.pr_submit.fsm.should_retrigger`), post"
+    ) in wave6
+    # Unchanged pins (test_skill_binds_checkout_and_push_target_to_pr_head).
+    assert (
+        "Next, when the cycle applied edits (a zero-edit cycle has no fix commit"
+        in wave6
+    )
+    machine = _prose(SKILL_DIR / "refs" / "state-machine.md")
+    assert "The parent check applies only when the cycle applied edits" in machine
+
+
+def test_frozen_head_wave0_bullet_says_the_plan_gate_is_skipped():
+    """Issue 1276 (item PS-1b): the new Wave 0 bullet says the clamp applies before any
+    wave and that the plan gate is skipped when the head is frozen."""
+    skill = (SKILL_DIR / "SKILL.md").read_text(encoding="utf-8")
+    bullets = [
+        ln for ln in skill.splitlines() if ln.startswith("- **Wave 0 frozen head")
+    ]
+    assert len(bullets) == 1
+    bullet = bullets[0]
+    assert "`--frozen-head`" in bullet
+    assert "the clamp applies before any wave" in bullet
+    assert (
+        "cap the requested ordinal at 1 and force `--conflict-max-tier` to 0" in bullet
+    )
+    assert "The plan gate bullet above is skipped" in bullet
+    assert "`plan_gate_refused`" in bullet
+    # the end report replaces the level-1 offer, and the head never changes
+    assert 'replaces the level-1 "fix these? y/n" offer' in bullet
+    assert "the head does not change" in bullet
+    # it sits after the Wave 0 plan gate and merge-guard bullets and before Wave 1
+    assert skill.index("- **Wave 0 plan gate") < skill.index(bullet)
+    assert skill.index("- **Wave 0 merge-guard hook") < skill.index(bullet)
+    assert skill.index(bullet) < skill.index("- **Wave 1 (L1+):**")
+    # the pinned plan gate bullet is unchanged by the new bullet
+    gate = next(
+        ln for ln in skill.splitlines() if ln.startswith("- **Wave 0 plan gate")
+    )
+    assert "a convergence point, not a deterministic layer" in gate
+
+
+def test_frozen_head_is_named_in_command_skill_and_state_machine_ref():
+    """Issue 1276: the flag is named in the command file (hint, Options row, Activation
+    list, Will Not boundary), in the skill (Required Input row, Wave 0 bullet, Will Not
+    Do list) and in the state-machine reference (one paragraph, no new state)."""
+    command = (REPO_ROOT / "src/superclaude/commands/pr-submit.md").read_text(
+        encoding="utf-8"
+    )
+    skill = (SKILL_DIR / "SKILL.md").read_text(encoding="utf-8")
+    machine = (SKILL_DIR / "refs" / "state-machine.md").read_text(encoding="utf-8")
+    flag = "`--frozen-head`"
+
+    hint = next(ln for ln in command.splitlines() if ln.startswith("argument-hint:"))
+    assert "[--frozen-head]" in hint
+    assert any(ln.startswith("| `--frozen-head` |") for ln in command.splitlines())
+    activation = command.split("## Activation", 1)[1].split("## Boundaries", 1)[0]
+    assert flag in activation
+    will_not = next(ln for ln in command.splitlines() if ln.startswith("**Will Not:**"))
+    assert flag in will_not
+
+    assert any(ln.startswith("| `--frozen-head` |") for ln in skill.splitlines())
+    assert any(
+        ln.startswith("- **Wave 0 frozen head") and flag in ln
+        for ln in skill.splitlines()
+    )
+    will_not_do = skill.split("## Will Not Do", 1)[1].split("## Error Handling", 1)[0]
+    assert flag in will_not_do
+
+    assert "**Frozen head (`--frozen-head`" in machine
+    assert "adds no new state" in machine
+
+
+# Issue 1388 (CR-03, CR-04, CR-10, CR-11, CR-14): the frozen-run text of the skill agrees with itself.
+def _skill_line(prefix):
+    skill = (SKILL_DIR / "SKILL.md").read_text(encoding="utf-8")
+    return next(ln for ln in skill.splitlines() if ln.startswith(prefix))
+
+
+def test_wave_6b_runs_at_l1_and_above_in_the_wave_map_and_the_bullet():
+    skill = (SKILL_DIR / "SKILL.md").read_text(encoding="utf-8")
+    assert "Wave 6b: (L1+) decline" in _skill_line("Wave 6b:")
+    assert _skill_line("- **Wave 6b").startswith("- **Wave 6b (L1+ decline fallback")
+    assert "(L3) decline" not in skill
+    assert "L2+ decline fallback" not in skill
+
+
+def test_wave_6b_says_what_a_level_1_fallback_does_and_passes_no_offer_when_frozen():
+    bullet = _skill_line("- **Wave 6b")
+    assert "At L1 the fallback review's verified findings are only proposed" in bullet
+    assert (
+        "a frozen run passes `--no-remediation-offer` instead of `--remediation-offer`"
+        in bullet
+    )
+
+
+def test_the_auggie_fallback_ref_passes_no_offer_when_frozen():
+    ref = (SKILL_DIR / "refs" / "auggie-fallback.md").read_text(encoding="utf-8")
+    assert "a frozen run passes `--no-remediation-offer`" in ref
+    assert "--depth quick --remediation-offer" in ref
+
+
+def test_wave_4_says_the_frozen_report_replaces_its_offer_and_keeps_its_pinned_text():
+    bullet = _skill_line("- **Wave 4:**")
+    assert (
+        "With `--frozen-head` the Wave 0 frozen head bullet's report replaces this offer"
+        in bullet
+    )
+    assert (
+        "Before the cycle's first edit, record the operator's pending files "
+        "(`git status --porcelain=v1 -z --untracked-files=all`"
+    ) in bullet
+
+
+def test_the_frozen_bullet_names_the_conflict_skip_and_no_design_item_id():
+    bullet = _skill_line("- **Wave 0 frozen head")
+    assert "pr_conflicting" in bullet
+    assert "item PS-1b of the design" not in bullet
+
+
+def _command_frozen_will_not():
+    command = (REPO_ROOT / "src/superclaude/commands/pr-submit.md").read_text(
+        encoding="utf-8"
+    )
+    will_not = next(ln for ln in command.splitlines() if ln.startswith("**Will Not:**"))
+    return will_not[will_not.index("With `--frozen-head`") :]
+
+
+def test_the_command_will_not_line_names_the_base_merge():
+    assert "merge the base into the PR head" in _command_frozen_will_not()
+
+
+def test_the_command_will_not_line_says_the_checkout_may_be_rebased_at_level_0():
+    assert (
+        "the local checkout may be rebased at level 0; the pull request head is not"
+        in _command_frozen_will_not()
+    )
+
+
+def test_the_frozen_will_not_line_says_the_checkout_may_be_rebased_at_level_0():
+    line = _skill_line("- With `--frozen-head`, at any `--monitor` value")
+    assert (
+        "the local checkout may be rebased at level 0; the pull request head is not"
+        in line
+    )
+
+
+# Issue 1388 (CR-02): the freeze is recorded on `run_started`, so a resumed run stays frozen and no text
+# tells a person to type the flag again for `--resume` (the `--worktree` flag still has no record).
+def test_the_required_input_row_says_the_freeze_is_recorded_in_the_run_log():
+    row = _skill_line("| `--frozen-head` |")
+    assert (
+        "the freeze is recorded in the run log by the `run_started` event field "
+        "`frozen_head`"
+    ) in row
+    assert "Type it again with `--resume`: nothing in the run log records it" not in row
+
+
+def test_the_frozen_bullet_records_the_freeze_and_reads_it_back_on_resume():
+    bullet = _skill_line("- **Wave 0 frozen head")
+    assert not bullet.endswith("Type `--frozen-head` again with `--resume`.")
+    assert "appends `run_started` with `frozen_head: true` as its first event" in bullet
+    assert 'reads `rebuild_state()["frozen_head"]` before Wave 0' in bullet
+    assert (
+        "treats the run as frozen when that value or the typed flag says so" in bullet
+    )
+
+
+def test_the_output_contract_has_a_frozen_head_row():
+    assert _skill_line("| `frozen_head` |").count("|") >= 4
+
+
+def test_no_command_or_guide_text_tells_a_person_to_retype_the_flag_for_resume():
+    command = (REPO_ROOT / "src/superclaude/commands/pr-submit.md").read_text(
+        encoding="utf-8"
+    )
+    row = next(
+        ln for ln in command.splitlines() if ln.startswith("| `--frozen-head` |")
+    )
+    assert "again with `--resume`" not in row
+    guides = REPO_ROOT / "docs" / "user-guide"
+    commands = " ".join((guides / "commands.md").read_text(encoding="utf-8").split())
+    assert "type `--frozen-head` again with `--resume`" not in commands
+    flags = (guides / "flags.md").read_text(encoding="utf-8")
+    flags_row = next(
+        ln for ln in flags.splitlines() if ln.startswith("| `--frozen-head`")
+    )
+    assert "and again with `--resume`" not in flags_row
+    # The developer page that came in with pull request 1398 repeated the old limit (final check of issue 1388).
+    page = " ".join(
+        (REPO_ROOT / "docs/developer-guide/pr-submit-merge-guard.md")
+        .read_text(encoding="utf-8")
+        .split()
+    )
+    assert "and again with `--resume`; nothing in the run log records it" not in page
+    assert "records the freeze on the `run_started` event" in page
+
+
+def test_the_worktree_flag_still_tells_a_person_to_type_it_again_with_resume():
+    # Preservation: `--worktree` has no record, so its resume instruction stays.
+    command = (REPO_ROOT / "src/superclaude/commands/pr-submit.md").read_text(
+        encoding="utf-8"
+    )
+    assert (
+        "- `--worktree <path>`, when typed (type it again with `--resume`)." in command
+    )
+    assert "Type it again with `--resume`: nothing in the run log records it" in (
+        _skill_line("| `--worktree <path>` |")
+    )

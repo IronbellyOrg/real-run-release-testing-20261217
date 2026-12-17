@@ -1,0 +1,28 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Write|Edit",
+        "description": "Reject-with-redirect: writes to `.claude/skills/*-workspace/**` are denied with a message naming the correct destination `.dev/eval-workspaces/<skill>/<remainder>`. Semantics are deny + explanatory message (Claude Code hooks do not transparently rewrite paths) — Claude is expected to retry against the redirected path. Source: phase-3-tasklist.md T03.01, FR-L1.1, R-007. Pattern precision (R-01): only `<...>/.claude/skills/<X>-workspace/<remainder>` matches; `.claude/skills/<X>/workspace.md` and `.claude/skills/<X>/file.md` are NOT affected.",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "$CLAUDE_PROJECT_DIR/.claude/hooks/reject-workspace-writes.sh",
+            "timeout": 3
+          }
+        ]
+      },
+      {
+        "matcher": "Skill",
+        "description": "Phase-0 gate for sc:recommend. When the Skill tool invokes `sc-recommend` (or legacy `sc-recommend-protocol`), inject a context block reminding the model that live surface enumeration + mandatory auggie semantic ranking + per-candidate Read-based verification are required before any recommendation is emitted. Fail-open (exit 0); the hook does not block the Skill tool, it makes the Phase 0 contract unmissable at the moment of invocation. Source: src/superclaude/skills/sc-recommend/SKILL.md Phase 0.",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "$CLAUDE_PROJECT_DIR/.claude/hooks/sc-recommend-phase0.sh",
+            "timeout": 3
+          }
+        ]
+      }
+    ]
+  }
+}

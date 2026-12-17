@@ -1,0 +1,218 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "superclaude"
+version = "6.4.1"
+description = "AI-enhanced development framework for Claude Code - pytest plugin with optional skills"
+readme = "README.md"
+license = {text = "MIT"}
+authors = [
+    {name = "Kazuki Nakai"},
+    {name = "NomenAK", email = "anton.knoery@gmail.com"},
+    {name = "Mithun Gowda B", email = "mithungowda.b7411@gmail.com"}
+]
+requires-python = ">=3.10"
+keywords = ["claude", "ai", "automation", "framework", "pytest", "plugin", "testing", "development"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Framework :: Pytest",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+    "Topic :: Software Development :: Testing",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Environment :: Console",
+]
+
+dependencies = [
+    "pytest>=7.0.0",
+    "click>=8.0.0",
+    "rich>=13.0.0",
+    "pyyaml>=6.0",
+    "jsonschema>=4.0.0",
+    "jinja2>=3.0",
+    "pexpect>=4.9",
+    "httpx>=0.27",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest-cov>=4.0.0",
+    "pytest-benchmark>=4.0.0",
+    "scipy>=1.10.0",  # For A/B testing
+    # Pinned exactly: `ruff format` output is version-sensitive, so an
+    # unpinned floor let CI install newer ruffs whose reformatting drifted
+    # `ruff format --check` red against the committed tree. Pin so CI and
+    # local format deterministically agree; bump deliberately + reformat.
+    "ruff==0.15.20",
+    "mypy>=1.0",
+]
+test = [
+    "pytest>=7.0.0",
+    "pytest-cov>=4.0.0",
+    "scipy>=1.10.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/SuperClaude-Org/SuperClaude_Framework"
+GitHub = "https://github.com/SuperClaude-Org/SuperClaude_Framework"
+"Bug Tracker" = "https://github.com/SuperClaude-Org/SuperClaude_Framework/issues"
+Documentation = "https://github.com/SuperClaude-Org/SuperClaude_Framework/blob/main/README.md"
+
+# ⭐ CLI commands (hatchling format)
+[project.scripts]
+superclaude = "superclaude.cli.main:main"
+ic = "superclaude.cli.ic:main"
+
+# ⭐ pytest plugin auto-discovery (most important!)
+[project.entry-points.pytest11]
+superclaude = "superclaude.pytest_plugin"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/superclaude"]
+include = [
+    "src/**",
+    "plugins/**",
+]
+
+[tool.hatch.build.targets.wheel.force-include]
+"src" = "superclaude/_src"
+"plugins" = "superclaude/_plugins"
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "src/",
+    "plugins/",
+    "tests/",
+    "README.md",
+    "LICENSE",
+    "pyproject.toml",
+]
+exclude = [
+    "*.pyc",
+    "__pycache__",
+    ".git*",
+    ".venv*",
+    "*.egg-info",
+    ".DS_Store",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+python_classes = ["Test*"]
+python_functions = ["test_*"]
+addopts = [
+    "-v",
+    "--strict-markers",
+    "--tb=short",
+]
+markers = [
+    "unit: Unit tests",
+    "integration: Integration tests",
+    "hallucination: Hallucination detection tests",
+    "performance: Performance benchmark tests",
+    "slow: Slow tests (performance benchmarks, large datasets)",
+    "confidence_check: Pre-execution confidence assessment",
+    "self_check: Post-implementation validation",
+    "reflexion: Error learning and prevention",
+    "complexity: Task complexity level (simple, medium, complex)",
+    "diagnostic: Sprint diagnostic framework tests",
+    "diagnostic_l0: Level 0 - Pipeline smoke tests",
+    "diagnostic_l1: Level 1 - Component tests",
+    "diagnostic_l2: Level 2 - Integration tests",
+    "diagnostic_l3: Level 3 - System tests",
+    "diagnostic_negative: Negative / failure mode tests",
+    "e2e_trailing: End-to-end tests with trailing gate mode (T09.01)",
+    "backward_compat: Backward compatibility regression tests (T09.02)",
+    "property_based: Property-based tests using hypothesis (T09.03)",
+    "nfr_benchmark: Non-functional requirement benchmark tests (T09.04)",
+    "gate_performance: Gate evaluation performance benchmarks",
+    "context_injection_test: Context injection and task summary tests",
+    "thread_safety: Thread safety and concurrency tests",
+    "agent_regression: Agent spec extension regression tests (Phase 6, R7 mitigation)",
+    "imm: Immediate-priority swarm acceptance tests (IMM-3/4/5/6 + §11.5) -- NFR-007 / T08.03",
+    "inv: Invariant remediation swarm tests (INV-001/002/003/005/007/010/014) -- NFR-007 / T08.03",
+    "loop_guard: Loop-guard / round-counter fence-post tests (INV-001)",
+    "autonomy: Autonomy-tier gate tests (zero-edit-no-push, etc.)",
+    "recovery: Crash-recovery / resume reconstruction tests (FM-1..12)",
+    "p0: P0 priority acceptance tests",
+    "regression: Mandatory regression-gate tests (e.g. TM-0 per-phase turn-budget starvation guard)",
+    "observe_real_process: observer test that may start a real child process (lifts the subprocess guard)",
+    "paid_real: real model sessions that cost money (issue 980); skipped unless BOTH the --paid-run option and IRONCLAUDE_PAID_RUN=1 are set",
+]
+
+[tool.coverage.run]
+source = ["src/superclaude"]
+omit = [
+    "*/tests/*",
+    "*/test_*",
+    "*/__pycache__/*",
+    "*/.*"
+]
+
+[tool.coverage.report]
+exclude_lines = [
+    "pragma: no cover",
+    "def __repr__",
+    "if self.debug:",
+    "if settings.DEBUG",
+    "raise AssertionError",
+    "raise NotImplementedError",
+    "if 0:",
+    "if __name__ == .__main__.:",
+    "if TYPE_CHECKING:",
+]
+show_missing = true
+
+[tool.ruff]
+line-length = 88
+target-version = "py310"
+exclude = ["docs/"]
+# .dev/ contains non-distributable artifacts (release archives, eval workspaces, research scratch, sprint state) — analogous to docs/, never shipped, never imported by src/
+extend-exclude = [
+    ".dev/",
+    "tests/audit/fixtures/syntax_error.py",  # deliberate bad-syntax fixture for graceful-degradation tests
+]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "N", "W", "TID"]
+ignore = [
+    "E501",  # Line too long (handled by ruff format)
+    # N818: many existing exception classes (PtyDriverTimeout,
+    # ReporterContractViolation, HomeContainmentViolation, InvalidEvalId,
+    # ScratchRootViolation, EvalNotFound, etc.) are part of the public
+    # cli/eval/ API and deliberately omit the Error suffix; renaming
+    # them would break downstream callers without semantic gain.
+    "N818",
+]
+
+# T02.19 / FR-G1 — ban in-process anthropic SDK imports anywhere in the
+# repo so the cliEval harness can only reach Claude via the real
+# subprocess (PtyDriver T02.16 or ClaudeProcessAdapter T02.19). The ban
+# is intentionally global: no production code path under
+# `src/superclaude/` should ever import the anthropic SDK, so the rule
+# doubles as a safety net for non-eval modules as well. Per AC, running
+# `uv run ruff check src/superclaude/cli/eval/` flags any synthetic
+# `import anthropic` line under that subtree.
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"anthropic".msg = "FR-G1: in-process anthropic SDK imports are banned. Use the real `claude` subprocess via PtyDriver (cli/eval/pty_driver.py) or ClaudeProcessAdapter (cli/eval/claude_process.py)."
+"anthropic.AsyncAnthropic".msg = "FR-G1: in-process anthropic SDK imports are banned. Use the real `claude` subprocess via PtyDriver or ClaudeProcessAdapter."
+"anthropic.Anthropic".msg = "FR-G1: in-process anthropic SDK imports are banned. Use the real `claude` subprocess via PtyDriver or ClaudeProcessAdapter."
+
+[tool.mypy]
+python_version = "3.10"
+warn_return_any = true
+warn_unused_configs = true
+disallow_untyped_defs = false  # Allow for gradual typing
+check_untyped_defs = true
+no_implicit_optional = true
+warn_redundant_casts = true
+warn_unused_ignores = true

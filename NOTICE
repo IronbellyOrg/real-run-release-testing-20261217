@@ -1,0 +1,59 @@
+IronClaude / SuperClaude Framework
+Copyright (c) 2024 SuperClaude Framework Contributors
+
+This product includes software developed by third parties as listed below.
+The source code of this project is licensed under the MIT License (see
+LICENSE at the repository root).
+
+==============================================================================
+Third-party components
+==============================================================================
+
+1. ptytest (vendored fork)
+   -----------------------
+   Upstream:  https://github.com/brandon-fryslie/ptytest
+   License:   MIT License
+   Location:  src/superclaude/cli/eval/pty/
+
+   A fork of `brandon-fryslie/ptytest` is vendored under
+   `src/superclaude/cli/eval/pty/` and used as the PTY/pexpect driver layer for
+   the CLI evaluation harness (`superclaude eval`). The upstream MIT LICENSE
+   is retained verbatim at `src/superclaude/cli/eval/pty/LICENSE`, and
+   `src/superclaude/cli/eval/pty/PROVENANCE.md` records the fork SHA,
+   vendoring date, and the changes made relative to upstream.
+
+   The MIT License terms that apply to the vendored ptytest sources are
+   reproduced at the location named above. By including those sources in
+   this distribution, the IronClaude project preserves the original
+   copyright notice and permission notice as required by the MIT License.
+
+2. sc-closeout-protocol (adapted files)
+   ------------------------------------
+   Upstream:  https://github.com/Simple-With-Us/AI-Fleet-Coordinator
+   License:   Apache License, Version 2.0 (Apache-2.0)
+   Location:  src/superclaude/skills/sc-closeout-protocol/
+
+   The `/sc:closeout` skill adopts and changes two files written by Jay
+   Wedgeworth (Copyright 2026 Jay Wedgeworth): `skills/closeout/SKILL.md` and
+   `scripts/branch-landed.sh`. The Apache License text is kept verbatim at
+   `src/superclaude/skills/sc-closeout-protocol/LICENSE`, and
+   `src/superclaude/skills/sc-closeout-protocol/PROVENANCE.md` records the
+   source commits, the content hashes and the changes made. The upstream
+   repository has no NOTICE file, so there is no further notice to carry.
+
+3. worktree_cleanup (adapted rules)
+   ------------------------------
+   Upstream:  https://github.com/Simple-With-Us/AI-Fleet-Coordinator
+   License:   Apache License, Version 2.0 (Apache-2.0)
+   Location:  scripts/worktree_cleanup.py
+
+   The worktree cleanup script adapts rules from three files written by Jay
+   Wedgeworth (Copyright 2026 Jay Wedgeworth): `scripts/fleet_lanes/retire.py`,
+   `docs/protocols/lane-map.md` and `scripts/disk-janitor.sh`. The Apache License
+   text is kept verbatim at
+   `src/superclaude/skills/sc-closeout-protocol/LICENSE`, and
+   `scripts/worktree_cleanup_PROVENANCE.md` records what was kept, changed or
+   dropped for each rule. The upstream repository has no NOTICE file, so there
+   is no further notice to carry.
+
+==============================================================================

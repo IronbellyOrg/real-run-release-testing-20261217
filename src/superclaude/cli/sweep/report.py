@@ -1,0 +1,1083 @@
+"""Pure renderer for ``superclaude sweep``: Markdown report and JSON v1 (DESIGN 7.1, 7.4, 7.5).
+
+Every function here is a pure function of a ``SweepResult`` and a ``SweepContext``: it
+reads no clock, no file and no environment variable, and it starts no process. Only the
+standard library ``re`` and ``unicodedata`` and the ``models`` module are imported. The
+publication of the report (the one write) lives in ``commands``, never here.
+
+JSON v1 key ``asks`` (issue 980, additive, schema_version stays 1): one object per open ask
+in the transcript tails read, oldest first, one entry per ask id. Keys: ``ask_id``,
+``kind`` (``marker``, ``selection`` or ``dispatch``), ``row_id`` (the session row that holds it),
+``question`` (sanitized, never cut), ``options`` (``[{"label", "description"}]`` in the order
+shown), ``record_time``, ``age_seconds``, ``past_limit`` (True when older than the 10 minute
+delivery limit of WORKER-CONTRACT.md S14, None when the age is unknown),
+``past_degraded_limit`` (the same against the 15 minute degraded limit), ``moved_on``,
+``multi_select``, ``alias`` and ``project_key`` (the Claude project folder of the session's
+transcript, None without one). The dashboard of issues 409 and 716 reads this key.
+
+JSON v1 key ``safety_net`` (issue 980, additive): ``last_scan_at`` (when ``superclaude asks
+relay`` last finished a complete scan, None when none is recorded), ``limit_seconds`` (the
+delivery limit) and ``lapsed`` (True when the last scan is older than the limit, None when it
+is unknown), so a lapsed monitor shows on the dashboard as well as in the report.
+
+JSON v1 key ``ask_coverage`` (issue 757, additive): ``complete`` (False when an ask could have been
+missed), ``unknown_rows`` (sorted ids of rows whose transcript tail was cut with no human
+reply in it), ``excluded_rows`` (issue 1285: sorted ids of rows left out of ask coverage because
+their cut transcript is idle past the sweep window and no Orca join claimed it; they never make
+``complete`` False) and ``unscanned_sources`` (sanitized names of unscanned Claude project and
+transcript sources). The ask relay reads it instead of the report text.
+
+JSON v1 key ``rows[].detail`` (issue 706, additive): ``worktree_path``, ``branch``, ``origin_repo``,
+``links`` (``issue`` read from the branch name, ``pull_request`` always null), ``dimensions``
+(``lifecycle``, ``health``, ``result``, ``freshness``), ``summary``, ``recommendation`` (the
+report's own "Next inspection" sentence for the row's rule, tagged ``derived``) and
+``source``; each ``worktrees[]`` entry also gains ``branch`` and ``origin_repo``.
+"""
+
+from __future__ import annotations
+
+import re
+import unicodedata
+
+from .models import (
+    CLASSES,
+    JSON_SCHEMA_VERSION,
+    SCAN_CAP_REASON,
+    ClassifiedRow,
+    SourceCoverage,
+    SweepContext,
+    SweepResult,
+    WorktreeState,
+)
+
+CHECKED_ORCA_VERSION: str = "1.4.245"
+CELL_MAX: int = 200  # SP-23 (D4): a table cell is cut to this many characters
+
+_IDLE = CLASSES[5]  # "idle": the Historical sessions rows
+_UNKNOWN = CLASSES[7]  # "could not determine"
+
+NO_RECORDS = "No matching records. This is not an all-clear."
+DISTINCT = "Distinct affected sessions: {n} (set union, not a sum)"
+BOUND_LINE = "[Show cap or time budget reached; row total is a lower bound]"
+PAGE_LINE = "[Orca rows: worker list not read in full; total is a lower bound (see Source coverage)]"
+WORKTREES_LINE = "[child worktrees not discovered: Orca unavailable; worktree count is a lower bound]"
+# Orca answered, but the ``orca worktree ps`` source is unscanned (DESIGN 7.5): the reason is
+# that source row's ``unscanned`` text, passed through ``sanitize``.
+WORKTREES_PS_LINE = (
+    "[child worktrees not discovered: orca worktree ps unscanned ({reason}); "
+    "worktree count is a lower bound]"
+)
+COULD_NOT_JOIN = "could not join Orca workers to transcripts (tab map empty or stale)"
+# Must equal ``classify.NOTE_NO_CONTRACT``.
+NO_CONTRACT = "no contract read for this row; finished needs a parsed contract"
+# Must equal ``classify.NOTE_INVALID_CONTRACT``: a parsed contract that failed validation.
+INVALID_CONTRACT = "invalid contract:"
+NO_CONTRACT_HEADING = "### Settled workers with no contract read ({n})"
+NO_CONTRACT_LINE = (
+    "These workers have settled in Orca but no parsed contract was read for them, so "
+    "they are not counted as finished and nothing here says it is safe to close them."
+)
+WC13_NOTE = "WC-13 violation, review"
+SP24_LINE = (
+    "Stalled and fenced are not observed in Phase 1; a zero count does not mean "
+    "none occurred."
+)
+# WORKER-CONTRACT.md S14: an ask reaches the owner within 10 minutes (15 when degraded).
+# The sources whose scan decides whether every ask was seen (used by ``ask_coverage`` below and
+# by ``superclaude.cli.asks.relay``): the Claude project folders and the transcripts.
+ASK_SOURCE_PREFIXES = ("claude project ", "transcript ")
+ASK_DELIVERY_LIMIT_S = 600
+ASK_DEGRADED_LIMIT_S = 900
+ASKS_HEADING = "## Asks waiting for the owner"
+ASKS_NONE = (
+    "None found in the transcript tails read. This is not an all-clear: an ask outside "
+    "a cut tail is listed below as coverage unknown."
+)
+ASKS_LIMIT_LINE = (
+    "Delivery limit: 10 minutes from the record time (15 when degraded). Past limit is "
+    "yes when the ask is older than 10 minutes; the sweep cannot see whether delivery is "
+    "degraded, so the JSON also carries past_degraded_limit (older than 15 minutes). "
+    "Seen is not resolved: the sweep does not know whether an ask was relayed."
+)
+LAPSE_LINE = (
+    "Safety net lapsed: last sweep older than the delivery limit (last complete ask scan "
+    "{when}, {age} ago; limit 10 minutes)"
+)
+NO_SCAN_LINE = (
+    "Safety net: no complete ask scan is recorded (the engine tick has not run the ask "
+    "relay yet, or no run ledger exists to hold the time)."
+)
+SAFE_TO_CLOSE_LINE = (
+    "Safe to close never prints yes in Phase 1: each cell gives the terminal value, "
+    "the worktree value and, in parentheses, the reason for both."
+)
+
+# The ``next inspection`` value per rule name: what to read or check, nothing more.
+# One rule can match rows with different evidence, so ``waiting_signal`` and ``fallback``
+# name what the row's own Evidence cell names and stay true for every outcome of the rule.
+NEXT_INSPECTION: dict[str, str] = {
+    "blocked_contract": "read the contract's blocked question and the worker's last "
+    "transcript lines",
+    "orca_exit_proof": "read the worker's last transcript lines and its Orca worker-show "
+    "result",
+    "fenced": "read the fencing evidence named in the row",
+    "waiting_signal": "read what the Evidence cell names: the Orca agent-wait entry and the "
+    "worker's last transcript lines, the contract, or the ready Task in Orca task-list",
+    "terminal_ask": "read the open ask in the worker's last transcript lines: the marker "
+    "line, or the selection with its options",
+    "working": "read the worker's last transcript lines to confirm it is active",
+    "finished": "read the worker's report file and its contract",
+    "idle": "read the session's last transcript lines",
+    "person_active": "read the session's last transcript lines",
+    "fallback": "read the row's Evidence and Notes cells, then the sources marked "
+    "unscanned in Source coverage (if none, the session's last transcript lines)",
+}
+_NEXT_DEFAULT = "read the row's evidence and the source it names"
+
+_SESSION_DIMENSIONS = (
+    "Lifecycle",
+    "Phase",
+    "Health",
+    "Approval",
+    "Freshness",
+    "Result",
+    "Admission",
+    "Evidence packet",
+    "Policy",
+    "Tests/review",
+)
+
+
+# --- Small helpers ----------------------------------------------------------------------
+
+
+def _iso(value: object) -> str | None:
+    """UTC ISO 8601 with a ``Z`` suffix for an aware UTC datetime; None for anything else."""
+    if value is None or not hasattr(value, "isoformat"):
+        return None
+    return value.isoformat(timespec="seconds").replace("+00:00", "Z")  # type: ignore[attr-defined]
+
+
+def _window_text(window: object) -> str:
+    seconds = int(window.total_seconds())  # type: ignore[attr-defined]
+    if seconds > 0 and seconds % 3600 == 0:
+        return f"{seconds // 3600}h"
+    if seconds > 0 and seconds % 60 == 0:
+        return f"{seconds // 60}m"
+    return f"{seconds}s"
+
+
+def _yn(value: bool | None) -> str:
+    return "unknown" if value is None else ("yes" if value else "no")
+
+
+def _age_text(seconds: int | None) -> str:
+    if seconds is None:
+        return "unknown"
+    if seconds < 60:
+        return f"{seconds}s"
+    if seconds < 3600:
+        return f"{seconds // 60}m"
+    if seconds < 86400:
+        return f"{seconds // 3600}h {seconds % 3600 // 60}m"
+    return f"{seconds // 86400}d {seconds % 86400 // 3600}h"
+
+
+def _wait_age_s(row: ClassifiedRow, ctx: SweepContext) -> int | None:
+    """Seconds since a wait began (SP-15): the earlier of a blocked contract's file time and
+    the agentWait time; None when neither is known or the earlier one is in the future."""
+    orca, contract = row.row.orca, row.row.contract
+    times = []
+    if contract is not None and contract.worker_status == "blocked":
+        times.append(contract.mtime)
+    if orca is not None and orca.agent_wait is not None:
+        times.append(orca.agent_wait_since)
+    known = [t for t in times if t is not None]
+    if not known:
+        return None
+    seconds = int((ctx.now - min(known)).total_seconds())
+    return seconds if seconds >= 0 else None
+
+
+def _table(headers: tuple[str, ...], rows: list[tuple[str, ...]]) -> str:
+    """A Markdown table; every cell goes through ``cell`` and an empty cell is ``none``."""
+    lines = [
+        "| " + " | ".join(headers) + " |",
+        "|" + "|".join("---" for _ in headers) + "|",
+    ]
+    for row in rows:
+        lines.append("| " + " | ".join(cell(c) or "none" for c in row) + " |")
+    return "\n".join(lines)
+
+
+def _is_ready(row: ClassifiedRow) -> bool:
+    return row.row.orca is not None and row.row.orca.status == "ready"
+
+
+def _rows(result: SweepResult, class_name: str) -> list[ClassifiedRow]:
+    return [r for r in result.rows if r.classification.class_name == class_name]
+
+
+def _distinct(ids: object) -> str:
+    return DISTINCT.format(n=len(set(ids)))  # type: ignore[call-overload]
+
+
+def _version_line(observed: str | None) -> str:
+    if observed is not None and observed.split("-", 1)[0] == CHECKED_ORCA_VERSION:
+        return f"Orca lock risk: unlikely (checked for Orca {CHECKED_ORCA_VERSION})"
+    seen = sanitize(observed) if observed else "unknown"
+    return (
+        f"Orca lock risk: UNVERIFIED (checked for Orca {CHECKED_ORCA_VERSION}; "
+        f"observed {seen})"
+    )
+
+
+def _worktrees_line(result: SweepResult) -> str | None:
+    """The header banner for incomplete worktree discovery, or None when it is complete."""
+    if not result.orca_available:
+        return WORKTREES_LINE
+    for s in result.sources:
+        if s.name == "orca worktree ps" and s.unscanned:
+            return WORKTREES_PS_LINE.format(reason=sanitize(s.unscanned))
+    return None
+
+
+# --- Sections (DESIGN 7.5, in order) ----------------------------------------------------
+
+
+def _scan_age_s(ctx: SweepContext) -> int | None:
+    """Seconds since the ask safety net last finished a complete scan; None when unknown or in the future."""
+    if ctx.last_scan_at is None:
+        return None
+    seconds = int((ctx.now - ctx.last_scan_at).total_seconds())
+    return seconds if seconds >= 0 else None
+
+
+def _lapse_line(ctx: SweepContext) -> str | None:
+    """The lapse line when the last complete scan is older than the delivery limit, else None."""
+    age = _scan_age_s(ctx)
+    if age is None or age <= ASK_DELIVERY_LIMIT_S:
+        return None
+    return LAPSE_LINE.format(when=_iso(ctx.last_scan_at), age=_age_text(age))
+
+
+def _scan_lines(ctx: SweepContext) -> list[str]:
+    """Header lines for the safety net: the last scan time when known, then the lapse line."""
+    if ctx.last_scan_at is None:
+        return []
+    lines = [f"Last complete ask scan: {_iso(ctx.last_scan_at)}"]
+    lapse = _lapse_line(ctx)
+    return lines + ([lapse] if lapse else [])
+
+
+def _folders_line(scope) -> str:  # a models.ProjectScope; report.py imports only models
+    """The folders the sweep reads: the main checkout and its Orca worktree folder."""
+    if scope.known:
+        return sanitize(f"Project folders: {scope.main} . {scope.worktree_folder}")
+    return sanitize(
+        f"Project folders: {scope.root} only (identity unknown: {scope.reason})"
+    )
+
+
+def _header(result: SweepResult, ctx: SweepContext) -> str:
+    summary = result.summary
+    shown, total = summary["visible"], summary["total"]
+    sources = " . ".join(
+        sanitize(f"{s.name} {s.coverage}")
+        + (f" (age {s.age_seconds}s)" if s.age_seconds is not None else "")
+        for s in result.sources
+    )
+    lines = [
+        f"READ ONLY . observed {_iso(ctx.now)} . collected "
+        f"{_iso(result.collected_start)} to {_iso(result.collected_end)} "
+        "(not an atomic runtime snapshot)",
+        f"Scope: Runs {sanitize(', '.join(ctx.runs)) or 'none'} . worktrees "
+        f"{len(result.worktrees)} . sessions {shown}/{total} "
+        f"(lower bound: remote hosts not scanned) . window {_window_text(ctx.window)}",
+        *([sanitize(ctx.run_source)] if ctx.run_source is not None else []),
+        *_scan_lines(ctx),
+        *([_folders_line(ctx.scope)] if ctx.scope is not None else []),
+        f"Orca binary: {sanitize(result.orca_binary)}",
+        f"Sources: {sources or 'none'}",
+        "Messages coverage: partial",
+        _version_line(result.orca_version),
+        "Untracked paths: listed per file (--untracked-files=all); not observed in a "
+        "worktree whose status was unread",
+    ]
+    worktrees_line = _worktrees_line(result)
+    if worktrees_line is not None:
+        lines.append(worktrees_line)
+    if int(summary["bound_reached"]) >= 1:  # type: ignore[call-overload]
+        lines.append(BOUND_LINE)
+    if result.truncated:
+        lines.append(PAGE_LINE)
+    return "\n".join(lines)
+
+
+def _source_coverage(result: SweepResult, ctx: SweepContext) -> str:
+    out = ["## Source coverage", ""]
+    if not result.sources:
+        out.append(NO_RECORDS)
+        return "\n".join(out)
+    rows = [
+        (
+            s.name,
+            s.coverage,
+            "unknown" if s.age_seconds is None else str(s.age_seconds),
+            f"unscanned: {s.unscanned}" if s.unscanned else "",
+        )
+        for s in result.sources
+    ]
+    out.append(_table(("Source", "Coverage", "Age (s)", "Unscanned"), rows))
+    return "\n".join(out)
+
+
+def _open_asks(result: SweepResult, ctx: SweepContext) -> list:
+    """``(ask, row)`` per ask id, oldest first; one entry per id however many rows hold it."""
+    seen: dict = {}
+    for r in result.rows:
+        for ask in r.row.asks:
+            seen.setdefault(ask.ask_id, (ask, r))
+
+    def age_of(item: tuple) -> int | None:
+        stamp = item[0].record_ts
+        if stamp is None:
+            return None
+        seconds = int((ctx.now - stamp).total_seconds())
+        return seconds if seconds >= 0 else None
+
+    ordered = sorted(
+        seen.values(),
+        key=lambda i: (age_of(i) is None, -(age_of(i) or 0), i[0].ask_id),
+    )
+    return [(ask, r, age_of((ask, r))) for ask, r in ordered]
+
+
+def _past_limit(age: int | None) -> bool | None:
+    return None if age is None else age > ASK_DELIVERY_LIMIT_S
+
+
+def _past_degraded_limit(age: int | None) -> bool | None:
+    """The sweep cannot see whether delivery is degraded: this is the 15 minute reading."""
+    return None if age is None else age > ASK_DEGRADED_LIMIT_S
+
+
+def _options_text(options: tuple) -> str:
+    return "; ".join(f"{i}. {label}" for i, (label, _) in enumerate(options, 1))
+
+
+def _asks(result: SweepResult, ctx: SweepContext) -> str:
+    """Asks waiting for the owner (issue 980): the question is printed word for word.
+
+    Only the ask id, the handle and the option labels go through ``cell``, which cuts text
+    at 200 characters; the question goes through ``sanitize`` alone, so it is never cut.
+    """
+    items = _open_asks(result, ctx)
+    out = [ASKS_HEADING, ""]
+    if items:
+        headers = (
+            "Ask ID",
+            "Handle",
+            "Kind",
+            "Age",
+            "Past limit",
+            "Question",
+            "Options",
+        )
+        lines = [
+            "| " + " | ".join(headers) + " |",
+            "|" + "|".join("---" for _ in headers) + "|",
+        ]
+        for ask, r, age in items:
+            lines.append(
+                "| "
+                + " | ".join(
+                    (
+                        cell(ask.ask_id) or "none",
+                        cell(r.row.row_id) or "none",
+                        ask.kind,
+                        _age_text(age),
+                        _yn(_past_limit(age)),
+                        sanitize(ask.question) or "none",
+                        cell(_options_text(ask.options)) or "none",
+                    )
+                )
+                + " |"
+            )
+        out += lines
+    else:
+        out.append(ASKS_NONE)
+    unknown = sorted(r.row.row_id for r in result.rows if r.row.ask_coverage_unknown)
+    out += ["", ASKS_LIMIT_LINE]
+    if ctx.last_scan_at is None:
+        out.append(NO_SCAN_LINE)
+    if unknown:
+        out.append(
+            "Ask coverage unknown (tail cut, no human reply in it): "
+            + sanitize(", ".join(unknown))
+        )
+    return "\n".join(out)
+
+
+def _waiting_a(result: SweepResult, ctx: SweepContext) -> str:
+    # A terminal ask has no contract question; the asks group above lists it in full.
+    rows = [
+        r
+        for r in result.rows
+        if r.classification.waiting_kind == "a"
+        and r.classification.rule != "terminal_ask"
+    ]
+    aged = [(_wait_age_s(r, ctx), r) for r in rows]
+    # Oldest first, tie-break by ID; rows of unknown age follow as their own group.
+    known = sorted(
+        ((a, r) for a, r in aged if a is not None),
+        key=lambda p: (-p[0], p[1].row.row_id),
+    )
+    unknown = sorted(
+        ((a, r) for a, r in aged if a is None), key=lambda p: p[1].row.row_id
+    )
+    table_rows = []
+    for age, r in known + unknown:
+        row, orca = r.row, r.row.orca
+        affected = ", ".join(
+            part
+            for part in (
+                f"Run {orca.run}" if orca is not None else "",
+                f"worktree {orca.worktree_path}" if orca and orca.worktree_path else "",
+            )
+            if part
+        )
+        table_rows.append(
+            (
+                row.row_id,
+                _age_text(age),
+                (row.contract.blocked_question if row.contract else None) or "unknown",
+                "unknown",
+                "unknown",
+                affected or "unknown",
+                r.classification.evidence,
+            )
+        )
+    out = ["## Waiting on a person (a)", ""]
+    if table_rows:
+        headers = (
+            "ID",
+            "Age",
+            "Question",
+            "Requested by",
+            "Decision owner",
+            "Affected",
+        )
+        out.append(_table((*headers, "Evidence"), table_rows))
+        out += ["", _distinct(r.row.row_id for r in rows)]
+    else:
+        out.append(NO_RECORDS)
+    out += ["", "Seen is not resolved", "Answered: could not determine"]
+    return "\n".join(out)
+
+
+def _waiting_b(result: SweepResult, ctx: SweepContext) -> str:
+    rows = [r for r in result.rows if r.classification.waiting_kind == "b"]
+    frozen = sorted((r for r in rows if not _is_ready(r)), key=lambda r: r.row.row_id)
+    ready = sorted((r for r in rows if _is_ready(r)), key=lambda r: r.row.row_id)
+    out = ["## Waiting on a person (b)", ""]
+    if frozen:
+        out.append(
+            _table(
+                ("ID", "Policy reason", "Evidence"),
+                [
+                    (r.row.row_id, r.classification.rule, r.classification.evidence)
+                    for r in frozen
+                ],
+            )
+        )
+    else:
+        out.append(NO_RECORDS)
+    out += [
+        "",
+        "### Ready Tasks needing ownership review (creator not observable in Phase 1)",
+        "",
+    ]
+    if ready:
+        out.append(
+            _table(
+                ("ID", "Run", "Evidence"),
+                [
+                    (
+                        r.row.row_id,
+                        r.row.orca.run if r.row.orca else "",
+                        r.classification.evidence,
+                    )
+                    for r in ready
+                ],
+            )
+        )
+    else:
+        out.append(NO_RECORDS)
+    out += ["", f"Ready Tasks: {len(ready)}"]
+    if rows:
+        out += ["", _distinct(r.row.row_id for r in rows)]
+    return "\n".join(out)
+
+
+def _could_not_determine(result: SweepResult, ctx: SweepContext) -> str:
+    rows = sorted(_rows(result, _UNKNOWN), key=lambda r: r.row.row_id)
+    out = ["## Could not determine", ""]
+    if not rows:
+        out.append(NO_RECORDS)
+        return "\n".join(out)
+    unread = [r for r in rows if NO_CONTRACT in r.classification.notes]
+    others = [r for r in rows if NO_CONTRACT not in r.classification.notes]
+
+    def table(group: list[ClassifiedRow]) -> str:
+        return _table(
+            ("ID", "Rule", "Evidence", "Notes"),
+            [
+                (
+                    r.row.row_id,
+                    r.classification.rule,
+                    r.classification.evidence,
+                    "; ".join(r.classification.notes),
+                )
+                for r in group
+            ],
+        )
+
+    out.append(table(others) if others else NO_RECORDS)
+    if any(COULD_NOT_JOIN in r.classification.notes for r in rows):
+        out += ["", COULD_NOT_JOIN]
+    if unread:
+        out += [
+            "",
+            NO_CONTRACT_HEADING.format(n=len(unread)),
+            "",
+            NO_CONTRACT_LINE,
+            "",
+            table(unread),
+        ]
+    out += ["", _distinct(r.row.row_id for r in rows)]
+    return "\n".join(out)
+
+
+def _retained_problems(result: SweepResult, ctx: SweepContext) -> str:
+    lines: list[str] = []
+    shared: dict[str, list[str]] = {}
+    for w in result.worktrees:
+        for pkg in w.packages:
+            if pkg.state == "interrupted-archive":
+                lines.append(
+                    f"Worktree {sanitize(w.path)}: package {sanitize(pkg.id)} has an "
+                    "interrupted archive (.archiving marker present)"
+                )
+            elif pkg.state == "conflict":
+                lines.append(
+                    f"Worktree {sanitize(w.path)}: package {sanitize(pkg.id)} is in both "
+                    "to-do/ and done/ (conflict)"
+                )
+        for pid in w.shared_package_ids:
+            shared.setdefault(pid, []).append(w.path)
+    for pid in sorted(shared):
+        where = ", ".join(sanitize(p) for p in shared[pid])
+        lines.append(f"Active package {sanitize(pid)} is in several worktrees: {where}")
+    for r in sorted(result.rows, key=lambda r: r.row.row_id):
+        if WC13_NOTE in r.classification.notes:
+            lines.append(f"{sanitize(r.row.row_id)}: {WC13_NOTE}")
+    # A parsed contract that failed validation, in whatever class its row is. Any note may
+    # carry the prefix (it is not always the first note); an unread contract never does.
+    for r in sorted(result.rows, key=lambda r: r.row.row_id):
+        invalid = next(
+            (n for n in r.classification.notes if n.startswith(INVALID_CONTRACT)), None
+        )
+        if invalid is not None:
+            lines.append(
+                f"{sanitize(r.row.row_id)} ({sanitize(r.classification.class_name)}): "
+                f"{sanitize(invalid)}"
+            )
+    bound = int(result.summary["bound_reached"])  # type: ignore[call-overload]
+    if bound >= 1:
+        lines.append(
+            f"Show cap or time budget reached: {bound} Orca rows have no worker-show result"
+        )
+    out = ["## Retained problems", ""]
+    out += [f"- {line}" for line in lines] if lines else [NO_RECORDS]
+    return "\n".join(out)
+
+
+def _dimension_cells(r: ClassifiedRow) -> tuple[str, ...]:
+    row = r.row
+    freshness = row.freshness
+    if row.freshness_age_s is not None:
+        freshness = f"{row.freshness} ({row.freshness_age_s}s)"
+    return (
+        row.lifecycle,
+        row.phase,
+        row.health,
+        row.approval,
+        freshness,
+        row.result,
+        row.admission,
+        row.evidence_packet,
+        "frozen" if r.policy == "frozen" else "unknown",  # never "not frozen" (OQ-11)
+        row.tests_review if row.tests_review is not None else "unavailable",
+    )
+
+
+def _sessions(result: SweepResult, ctx: SweepContext) -> str:
+    rows = sorted(
+        (r for r in result.rows if r.classification.class_name != _IDLE),
+        key=lambda r: r.row.row_id,
+    )
+    total = result.summary["total"]
+    out = [f"## Sessions ({len(rows)}/{total})", "", SP24_LINE, SAFE_TO_CLOSE_LINE, ""]
+    if not rows:
+        out.append(NO_RECORDS)
+        return "\n".join(out)
+    headers = (
+        "ID",
+        *_SESSION_DIMENSIONS,
+        "Class",
+        "Rule",
+        "Evidence",
+        "Safe to close (terminal / worktree)",
+        "Notes",
+        "Next inspection",
+    )
+    body = []
+    for r in rows:
+        c = r.classification
+        label = c.class_name + (f" ({c.waiting_kind})" if c.waiting_kind else "")
+        body.append(
+            (
+                r.row.row_id,
+                *_dimension_cells(r),
+                label,
+                c.rule,
+                c.evidence,
+                f"{r.safe.terminal} / {r.safe.worktree}"
+                + (f" ({r.safe.reason})" if r.safe.reason else ""),
+                "; ".join(c.notes),
+                NEXT_INSPECTION.get(c.rule, _NEXT_DEFAULT),
+            )
+        )
+    out.append(_table(headers, body))
+    return "\n".join(out)
+
+
+def _package_states(w: WorktreeState) -> str:
+    return "; ".join(f"{p.id}: {p.state}" for p in w.packages) or "none"
+
+
+def _worktrees(result: SweepResult, ctx: SweepContext) -> str:
+    out = ["## Worktrees", ""]
+    if not result.worktrees:
+        out.append(NO_RECORDS)
+        return "\n".join(out)
+    rows = [
+        (
+            w.path,
+            _yn(w.uncommitted),
+            _yn(w.unpushed) + (f" ({w.upstream_note})" if w.upstream_note else ""),
+            _yn(w.dev_tasks_unsaved),
+            _package_states(w),
+            w.removable,
+            w.removable_reason or "",
+        )
+        for w in sorted(result.worktrees, key=lambda w: w.path)
+    ]
+    headers = (
+        "Path",
+        "Uncommitted",
+        "Unpushed",
+        ".dev/tasks/ unsaved",
+        "Package state",
+    )
+    out.append(_table((*headers, "Removable", "Reason"), rows))
+    return "\n".join(out)
+
+
+def _historical(result: SweepResult, ctx: SweepContext) -> str:
+    rows = sorted(_rows(result, _IDLE), key=lambda r: r.row.row_id)
+    out = ["## Historical sessions", ""]
+    if not rows:
+        out.append(NO_RECORDS)
+        return "\n".join(out)
+    out.append(
+        _table(
+            ("ID", "Last activity", "Evidence"),
+            [
+                (
+                    r.row.row_id,
+                    _iso(r.row.last_activity) or "unknown",
+                    r.classification.evidence,
+                )
+                for r in rows
+            ],
+        )
+    )
+    return "\n".join(out)
+
+
+def _shift_brief(result: SweepResult, ctx: SweepContext) -> str:
+    needing = {
+        r.row.row_id
+        for r in result.rows
+        if r.classification.waiting_kind in ("a", "b")
+        or r.classification.class_name == _UNKNOWN
+    }
+    return "\n".join(
+        [
+            "## Shift Brief",
+            "",
+            "Sessions waiting on a person (a or b) or could not determine:",
+            _distinct(needing),
+            "Raw logs are omitted. This brief is not an assurance of completeness.",
+        ]
+    )
+
+
+def _not_determined(result: SweepResult, ctx: SweepContext) -> str:
+    lines = [
+        f"- {sanitize(s.name)}: unscanned: {sanitize(s.unscanned)}"
+        for s in result.sources
+        if s.unscanned
+    ]
+    if not result.orca_available:
+        lines.append(
+            "- Orca became unavailable; the Orca sources marked unscanned above were not read"
+        )
+    if result.truncated:
+        lines.append(
+            "- A worker list was not read in full (see its unscanned rows); "
+            "the Orca row total is a lower bound"
+        )
+    lines.append("- Remote hosts were not scanned; the session count is a lower bound")
+    lines.append(
+        "- Messages coverage is partial: pending questions cannot be read without "
+        "consuming them"
+    )
+    return "\n".join(["## What I could not determine", "", *lines])
+
+
+def _footer(result: SweepResult, ctx: SweepContext) -> str:
+    listing = [f"- {sanitize(s.name)}: {sanitize(s.coverage)}" for s in result.sources]
+    lapse = _lapse_line(
+        ctx
+    )  # repeated here so the end of the report shows a lapsed net
+    return "\n".join(
+        ["Inspection only.", *([lapse] if lapse else []), *listing, "Report complete"]
+    )
+
+
+SECTIONS = (
+    _header,
+    _source_coverage,
+    _waiting_a,
+    _asks,
+    _waiting_b,
+    _could_not_determine,
+    _retained_problems,
+    _sessions,
+    _worktrees,
+    _historical,
+    _shift_brief,
+    _not_determined,
+    _footer,
+)
+
+# --- sanitize, cell, render, to_json ----------------------------------------------------
+
+_ESCAPES = re.compile(
+    r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?"  # OSC
+    r"|[\x1b\x9b]\[[0-?]*[ -/]*[@-~]?"  # CSI
+    r"|\x1b[@-Z\\-_]?"  # other two-character escapes
+)
+
+
+def sanitize(text: object) -> str:
+    """Make untrusted text safe for one table cell or line (FR-016, GQ-107).
+
+    Strips ESC, CSI and OSC sequences, control and bidi characters and carriage returns,
+    folds newlines to a space, and neutralises backslashes, ``|``, HTML tags and Markdown
+    links.
+    """
+    s = _ESCAPES.sub("", "" if text is None else str(text))
+    kept = []
+    for ch in s:
+        category = unicodedata.category(ch)
+        if ch == "\r":
+            continue
+        if ch in "\n\t\v\f\x85" or category in ("Zl", "Zp"):
+            kept.append(" ")
+        elif category in ("Cc", "Cf", "Cs", "Co"):
+            continue
+        else:
+            kept.append(ch)
+    s = "".join(kept)
+    # The backslash goes first, so a backslash in the text cannot pair with one added below.
+    for old, new in (
+        ("\\", "\\\\"),
+        ("|", "\\|"),
+        ("<", "&lt;"),
+        (">", "&gt;"),
+        ("[", "\\["),
+        ("]", "\\]"),
+    ):
+        s = s.replace(old, new)
+    return s
+
+
+def cell(text: object) -> str:
+    """``sanitize``, then cut to ``CELL_MAX`` characters ending in ``...``."""
+    s = sanitize(text)
+    return s if len(s) <= CELL_MAX else s[: CELL_MAX - 3] + "..."
+
+
+def render(result: SweepResult, ctx: SweepContext) -> str:
+    """The whole report: every ``SECTIONS`` block in order, ending ``Report complete``."""
+    return "\n\n".join(section(result, ctx) for section in SECTIONS) + "\n"
+
+
+# Issue 706: the only repositories whose issue links are written as URLs. The value is the
+# worktree's own ``origin_repo`` (lower-cased owner/name), never Orca's stored project id.
+LINKABLE_REPOS: frozenset[str] = frozenset({"ironbellyorg/ironclaude"})
+# An optional "<login>/", then "issue-<N>", then optionally "-<words>".
+_ISSUE_BRANCH = re.compile(r"^(?:[^/]+/)?issue-(\d+)(?:-.+)?$")
+_DETAIL_SOURCE = {
+    "worktree_path": "orca",
+    "branch": "git",
+    "origin_repo": "git",
+    "links": "derived",
+    "dimensions": "sweep",
+    "summary": "derived",
+    "recommendation": "derived",
+}
+
+
+def _norm_path(path: str) -> str:
+    return path.rstrip("/") or "/"
+
+
+def issue_link(branch: str | None, origin_repo: str | None) -> dict[str, object] | None:
+    """``{"number", "url", "basis"}`` read from the branch name, or None without an issue number."""
+    m = None if branch is None else _ISSUE_BRANCH.match(branch)
+    if m is None:
+        return None
+    number = int(m.group(1))
+    url = (
+        f"https://github.com/{origin_repo}/issues/{number}"
+        if origin_repo in LINKABLE_REPOS
+        else None
+    )
+    return {"number": number, "url": url, "basis": "branch name"}
+
+
+def _row_detail(
+    r: ClassifiedRow, by_path: dict[str, WorktreeState]
+) -> dict[str, object]:
+    path = None if r.row.orca is None else r.row.orca.worktree_path
+    wt = None if path is None else by_path.get(_norm_path(path))
+    branch = None if wt is None or wt.branch is None else sanitize(wt.branch)
+    origin = None if wt is None or wt.origin_repo is None else sanitize(wt.origin_repo)
+    return {
+        "worktree_path": None if path is None else sanitize(path),
+        "branch": branch,
+        "origin_repo": origin,
+        "links": {"issue": issue_link(branch, origin), "pull_request": None},
+        "dimensions": {
+            "lifecycle": r.row.lifecycle,
+            "health": r.row.health,
+            "result": r.row.result,
+            "freshness": r.row.freshness,
+        },
+        "summary": sanitize(
+            f"{r.classification.class_name}: {r.classification.evidence}"
+        ),
+        # the Sessions table's "Next inspection" text; it never depends on a worktree
+        "recommendation": sanitize(
+            NEXT_INSPECTION.get(r.classification.rule, _NEXT_DEFAULT)
+        ),
+        "source": dict(_DETAIL_SOURCE),
+    }
+
+
+def _cap_source_left_out(
+    source: SourceCoverage, left_out: set[tuple[str, str]]
+) -> bool:
+    """True for the scan-cap source row of a transcript the stale rule left out of ask coverage.
+
+    The row is named ``claude project <key> <file>`` (``probes._read_transcripts``) and its reason
+    starts with ``SCAN_CAP_REASON``; ``left_out`` holds the (project folder, file name) of every
+    excluded row's transcript. The row stays in Source coverage; it only stops counting against
+    ``complete`` (issue 1142, Codex review of PR 1304).
+    """
+    if not (source.unscanned or "").startswith(SCAN_CAP_REASON):
+        return False
+    key, _, file_name = source.name.removeprefix("claude project ").partition(" ")
+    return (key, file_name) in left_out
+
+
+def _ask_coverage(result: SweepResult) -> dict[str, object]:
+    """Whether this sweep read every transcript tail an ask could be in (issue 757, decision B).
+
+    ``unknown_rows``: sorted ids of the rows whose tail was cut with no human reply in it
+    (the rows behind the report's "Ask coverage unknown" line). ``excluded_rows``: sorted ids of
+    the rows the stale rule leaves out of ask coverage (issue 1285); they do not count against
+    ``complete``, and neither does the scan-cap source row of their transcript. ``unscanned_sources``:
+    the sanitized names of the transcript sources the sweep did not scan. ``complete`` is True only
+    when ``unknown_rows`` and ``unscanned_sources`` are empty. ``superclaude asks relay`` reads
+    this instead of the report text.
+    """
+    left_out = {
+        (r.row.transcript_path.parent.name, r.row.transcript_path.name)
+        for r in result.rows
+        if r.row.ask_coverage_excluded and r.row.transcript_path is not None
+    }
+    unknown = sorted(
+        sanitize(r.row.row_id) for r in result.rows if r.row.ask_coverage_unknown
+    )
+    excluded = sorted(
+        sanitize(r.row.row_id) for r in result.rows if r.row.ask_coverage_excluded
+    )
+    unscanned = [
+        name
+        for name in (
+            sanitize(s.name)
+            for s in result.sources
+            if s.unscanned and not _cap_source_left_out(s, left_out)
+        )
+        if name.startswith(ASK_SOURCE_PREFIXES)
+    ]
+    return {
+        "complete": not unknown and not unscanned,
+        "unknown_rows": unknown,
+        "excluded_rows": excluded,
+        "unscanned_sources": unscanned,
+    }
+
+
+def to_json(
+    result: SweepResult, ctx: SweepContext, report_path: str
+) -> dict[str, object]:
+    """The JSON v1 object (DESIGN 7.4): every key present, values sanitized but never cut."""
+    summary = result.summary
+    counts = summary["counts"]
+    by_path = {_norm_path(w.path): w for w in result.worktrees}
+    return {
+        "schema_version": JSON_SCHEMA_VERSION,
+        "observed_at": _iso(ctx.now),
+        "collected": {
+            "start": _iso(result.collected_start),
+            "end": _iso(result.collected_end),
+        },
+        "scope": {
+            "runs": [sanitize(r) for r in ctx.runs],
+            "root": sanitize(ctx.root),
+            "worktrees": len(result.worktrees),
+        },
+        "window": _window_text(ctx.window),
+        "orca_available": result.orca_available,
+        "sources": [
+            {
+                "name": sanitize(s.name),
+                "coverage": sanitize(s.coverage),
+                "age_seconds": s.age_seconds,
+                "unscanned": None if s.unscanned is None else sanitize(s.unscanned),
+            }
+            for s in result.sources
+        ],
+        "rows": [
+            {
+                "row_id": sanitize(r.row.row_id),
+                "class": r.classification.class_name,
+                "waiting_kind": r.classification.waiting_kind,
+                "rule": r.classification.rule,
+                "evidence": sanitize(r.classification.evidence),
+                "notes": [sanitize(n) for n in r.classification.notes],
+                "policy": r.policy,
+                "person_started": r.row.person_started,
+                "safe_to_close": {
+                    "terminal": r.safe.terminal,
+                    "worktree": r.safe.worktree,
+                    "reason": None
+                    if r.safe.reason is None
+                    else sanitize(r.safe.reason),
+                },
+                "detail": _row_detail(r, by_path),
+            }
+            for r in result.rows
+        ],
+        "worktrees": [
+            {
+                "path": sanitize(w.path),
+                "status_read": w.status_read,
+                "uncommitted": w.uncommitted,
+                "unpushed": w.unpushed,
+                "dev_tasks_unsaved": w.dev_tasks_unsaved,
+                "frozen": w.frozen,
+                "packages": [
+                    {"id": sanitize(p.id), "location": p.location, "state": p.state}
+                    for p in w.packages
+                ],
+                "shared_package_ids": [sanitize(i) for i in w.shared_package_ids],
+                "removable": w.removable,
+                "removable_reason": (
+                    None if w.removable_reason is None else sanitize(w.removable_reason)
+                ),
+                "branch": None if w.branch is None else sanitize(w.branch),
+                "origin_repo": None
+                if w.origin_repo is None
+                else sanitize(w.origin_repo),
+            }
+            for w in result.worktrees
+        ],
+        "waiting": {
+            "a": [sanitize(i) for i in result.waiting_a],
+            "b": [sanitize(i) for i in result.waiting_b],
+        },
+        "asks": [
+            {
+                "ask_id": sanitize(ask.ask_id),
+                "kind": ask.kind,
+                "row_id": sanitize(r.row.row_id),
+                "question": sanitize(
+                    ask.question
+                ),  # never cut: the dashboard shows it whole
+                "options": [
+                    {"label": sanitize(label), "description": sanitize(desc)}
+                    for label, desc in ask.options
+                ],
+                "record_time": _iso(ask.record_ts),
+                "age_seconds": age,
+                "past_limit": _past_limit(age),
+                "past_degraded_limit": _past_degraded_limit(age),
+                "moved_on": ask.moved_on,
+                "multi_select": ask.multi_select,
+                "alias": None if ask.alias is None else sanitize(ask.alias),
+                # the Claude project folder of the session's transcript (None when the row
+                # has no transcript): lets the ask relay keep only its own project's asks
+                "project_key": (
+                    None
+                    if r.row.transcript_path is None
+                    else sanitize(r.row.transcript_path.parent.name)
+                ),
+            }
+            for ask, r, age in _open_asks(result, ctx)
+        ],
+        "ask_coverage": _ask_coverage(result),
+        "summary": {
+            "counts": {name: counts[name] for name in CLASSES},  # type: ignore[index]
+            "bound_reached": summary["bound_reached"],
+            "visible": summary["visible"],
+            "historical": summary["historical"],
+            "total": summary["total"],
+            "total_is_lower_bound": summary["total_is_lower_bound"],
+        },
+        "safety_net": {
+            "last_scan_at": _iso(ctx.last_scan_at),
+            "limit_seconds": ASK_DELIVERY_LIMIT_S,
+            "lapsed": None
+            if _scan_age_s(ctx) is None
+            else _lapse_line(ctx) is not None,
+        },
+        "report_path": report_path,  # the real path: json.dumps escapes it, and Read needs it as is
+    }

@@ -1,0 +1,131 @@
+#!/usr/bin/env bash
+# ic — launch claude with --dangerously-skip-permissions and configurable model aliases
+#
+# Usage:
+#   ic                          # source ~/.aienv defaults, launch claude
+#   ic <alias-or-model>         # override haiku slot (positional shortcut)
+#   ic -p <preset>              # apply a named preset (all 3 slots)
+#   ic -H <m> -S <m> -O <m>     # per-slot overrides (haiku/sonnet/opus)
+#   ic --haiku <m> --sonnet <m> --opus <m>
+#   ic --no-yolo                # launch claude WITHOUT --dangerously-skip-permissions
+#   ic <alias> -- <claude-args> # forward args after -- to claude
+#
+# Resolution: a model value that is a lowercase name (kimi, qwen) becomes the value of
+# the variable of that name from ~/.aienv; any other value is passed to claude as is.
+#
+# ~/.aienv should define (in addition to existing exports):
+#   export kimi=kimi-k2.6
+#   export qwen=qwen3.6-plus
+#   ...
+#   export IC_PRESET_coding="opus=claude-opus-4-7 sonnet=gpt-codex haiku=kimi-k2.6"
+#   export IC_PRESET_fast="opus=claude-opus-4-7 sonnet=claude-sonnet haiku=glm-5-turbo"
+
+set -euo pipefail
+
+# Handle -h/--help before sourcing $AIENV: a failing line in that file must not
+# block help. Walk the arguments like the parser below does: an option that takes
+# a value skips it, and `--` ends the scan (everything after it is for claude).
+for ((i = 1; i <= $#; i++)); do
+  case "${!i}" in
+    -p|--preset|-H|--haiku|-S|--sonnet|-O|--opus) i=$((i + 1)) ;;
+    --) break ;;
+    -h|--help)
+      sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'
+      exit 0 ;;
+  esac
+done
+
+AIENV="${AIENV:-$HOME/.aienv}"
+if [[ -f "$AIENV" ]]; then
+  # shellcheck disable=SC1090
+  source "$AIENV"
+else
+  echo "ic: warning: $AIENV not found; proceeding without defaults" >&2
+fi
+
+# Resolve a token through ~/.aienv exports; fall back to literal value.
+# Looks up $<key> via indirect expansion — e.g. resolve kimi → $kimi → kimi-k2.6.
+# Only a name that starts with a lowercase letter can be an alias, as in the header
+# examples (kimi, qwen). That keeps environment variables such as PATH, HOME or
+# LITELLM_API_KEY from being picked up when a user passes those names literally.
+resolve() {
+  local key="$1"
+  # Only attempt indirect expansion for an alias-shaped name
+  # (literal model IDs like "qwen3.6-plus" contain "." / "-" and fall through).
+  if [[ "$key" =~ ^[a-z][a-zA-Z0-9_]*$ ]] && [[ -n "${!key:-}" ]]; then
+    printf '%s' "${!key}"
+  else
+    printf '%s' "$key"
+  fi
+}
+
+apply_preset() {
+  local name="$1"
+  local var="IC_PRESET_${name}"
+  if [[ -z "${!var:-}" ]]; then
+    echo "ic: unknown preset '$name' (expected \$$var in ~/.aienv)" >&2
+    exit 2
+  fi
+  # Preset format: "opus=<m> sonnet=<m> haiku=<m>" (any subset, space-separated)
+  local pair slot value
+  for pair in ${!var}; do
+    slot="${pair%%=*}"
+    value="${pair#*=}"
+    case "$slot" in
+      opus)   ANTHROPIC_DEFAULT_OPUS_MODEL="$(resolve "$value")" ;;
+      sonnet) ANTHROPIC_DEFAULT_SONNET_MODEL="$(resolve "$value")" ;;
+      haiku)  ANTHROPIC_DEFAULT_HAIKU_MODEL="$(resolve "$value")" ;;
+      *) echo "ic: unknown slot '$slot' in \$$var" >&2; exit 2 ;;
+    esac
+  done
+}
+
+# Parse args. Stop at `--`; everything after is forwarded to claude.
+claude_args=()
+yolo=1   # default: launch with --dangerously-skip-permissions
+while [[ $# -gt 0 ]]; do
+  # An option that takes a value must have one (reading a missing $2 under
+  # `set -u` would stop with Bash's "$2: unbound variable" instead).
+  case "$1" in
+    -p|--preset|-H|--haiku|-S|--sonnet|-O|--opus)
+      if [[ $# -lt 2 ]]; then
+        echo "ic: option $1 requires a value" >&2
+        exit 2
+      fi ;;
+  esac
+  case "$1" in
+    -p|--preset)   apply_preset "$2"; shift 2 ;;
+    -H|--haiku)    ANTHROPIC_DEFAULT_HAIKU_MODEL="$(resolve "$2")";  shift 2 ;;
+    -S|--sonnet)   ANTHROPIC_DEFAULT_SONNET_MODEL="$(resolve "$2")"; shift 2 ;;
+    -O|--opus)     ANTHROPIC_DEFAULT_OPUS_MODEL="$(resolve "$2")";   shift 2 ;;
+    --no-yolo)     yolo=0; shift ;;
+    --)            shift; claude_args+=("$@"); break ;;
+    -*)
+      # Unknown flag — forward to claude.
+      claude_args+=("$1"); shift ;;
+    *)
+      # First bare positional = haiku shortcut; later bare positionals forwarded.
+      if [[ -z "${HAIKU_SET:-}" ]]; then
+        ANTHROPIC_DEFAULT_HAIKU_MODEL="$(resolve "$1")"
+        HAIKU_SET=1
+      else
+        claude_args+=("$1")
+      fi
+      shift ;;
+  esac
+done
+
+export ANTHROPIC_DEFAULT_HAIKU_MODEL ANTHROPIC_DEFAULT_SONNET_MODEL ANTHROPIC_DEFAULT_OPUS_MODEL
+
+if [[ -t 2 ]]; then
+  printf 'ic: opus=%s  sonnet=%s  haiku=%s\n' \
+    "${ANTHROPIC_DEFAULT_OPUS_MODEL:-<unset>}" \
+    "${ANTHROPIC_DEFAULT_SONNET_MODEL:-<unset>}" \
+    "${ANTHROPIC_DEFAULT_HAIKU_MODEL:-<unset>}" >&2
+fi
+
+if [[ "$yolo" == 1 ]]; then
+  exec claude --dangerously-skip-permissions "${claude_args[@]}"
+else
+  exec claude "${claude_args[@]}"
+fi
